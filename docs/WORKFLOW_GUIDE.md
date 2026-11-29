@@ -473,11 +473,18 @@ with its sound:
 | Lanczos on 299–300 frames | a smoothed clip or a 60 fps clip to 2560×1440 | 62 s (48 fps, 247 frames) | 73 s (60 fps, 300 frames) |
 | Real-ESRGAN on a smoothed shot | 247 frames, 48 fps, to 2560×1440 in one pass | 454 s · 6.8 GB VRAM · 31 GB ComfyUI RAM | not allowed (not tested) |
 
-Limits (the server refuses anything else and says why):
+**No limits since 2026-11-29 (user decision):** the sizes, frame rates and lengths below are what the lab measured, not
+limits. The server refuses only impossible requests (an unknown method, a target that is not bigger, a clip already at the
+chosen rate); past the measured ones the job is queued with a note (`post_options.warnings`, also shown in the sheet).
+Every finished card offers upscale and smoothing, also an upscaled or smoothed one. App runs 2026-11-29 (test copy):
+RIFE 60 fps on a 15 s 2560×1440 24 fps clip (8 chunks of ~46 frames, ×5 then every second frame): 903 frames at 60 fps in
+5.4 min, every chunk seam as smooth as the frames around it; RTX VSR to 2560 on a 48 fps 1632×918 clip (723 frames): 75 s.
 
-- Real-ESRGAN takes sources up to 1920×1080 (either way round). RIFE and FSR 3 take up to 2560×1456, so an
-  upscaled clip can be smoothed too (issue #41). FILM takes up to 1632×928.
-  At 1080p FILM peaked at 9.77 GB, the edge where this card spills into shared memory.
+Measured (earlier these were limits):
+
+- Real-ESRGAN measured on sources up to 1920×1080 (either way round). RIFE and FSR 3 up to 2560×1456, so an
+  upscaled clip can be smoothed too (issue #41). FILM up to 1632×928:
+  at 1080p FILM peaked at 9.77 GB, the edge where this card spills into shared memory, and at 2560 it spilled.
 - Any length (issue #44). One pass of the 18 s character-swap clip (432 frames, 736×1280, 24 fps)
   worked for every method on the 3080: RIFE 42 s / 1.5 GB, FILM 143 s / 4.7 GB, Lanczos 110 s / 1.1 GB,
   Real-ESRGAN ×2 to 1472×2560 530 s / 6.8 GB, RTX VSR 48 s / 1.9 GB, FSR 3 14 s / 1.3 GB. RIFE, FILM,
@@ -486,12 +493,15 @@ Limits (the server refuses anything else and says why):
   inside one job, each processed like a short clip, and joined in order with the source's sound. Smoothing
   chunks also read the next chunk's first frame, so the frame between two chunks is still made. RTX VSR and
   FSR 3 stream frame by frame and never split. The job card shows the chunk count (for example 2/3).
-- Smoothing takes sources up to 30 fps. A clip at 48 or 60 fps cannot be smoothed again.
+- Smoothing was measured on 24 and 30 fps sources. A 48 fps clip can now be smoothed again (×2 = 96 fps), with a note.
 - **RIFE 60 and 120 fps** (issue #52): extra choices next to the usual ×2. RIFE ×5 turns 24 fps into 120 fps (four new
   frames between each pair); 60 fps keeps every second frame of that (an FFmpeg step on the CPU), which lands on exactly
   60 fps. Lab 2026-11-10, Missed Bus face and the rooftop jump (1632×928, 124 frames): 36 s and 42 s, 3.7 GB, 616 frames at
   120 fps; the user watched 24, 48, 60 and 120 fps side by side and rated 60 and 120 good. ×5 holds 5× the frames in RAM,
-  so only that tested size is allowed: **24 fps clips of up to 124 frames (5.2 s) at up to 1632×928**, one whole run. 120 fps
+  so the tested size was **24 fps clips of up to 124 frames (5.2 s) at up to 1632×928** in one run. Since 2026-11-29 any
+  clip: longer or bigger clips run in chunks sized from that run (124 × 1632×928 frame-pixels at ×5, about 50 frames at
+  2560×1440), joined at the RIFE rate and then stepped to 60 fps; other source rates get the multiplier and step that land
+  exactly on 60 / 120 (30 fps: ×2 / ×4; 48 fps: ×5 every 4th / every 2nd), or a resample when none does. 120 fps
   files are 9-42 MB; most sites play 60 fps at most.
 - Upscale targets have a 1920 or 2560 long side. Near-16:9 and near-9:16 sources get the standard sizes
   1920×1080 / 2560×1440 (or 1080×1920 / 1440×2560). The app's frame sizes are 1.75–1.83 wide, not
@@ -726,8 +736,8 @@ and Hard picture on one seed; joins invisible in all four, Hard picture steadier
   take's clock, so the voice window is the length the take delivers (part 1 plus each later part's new frames), e.g.
   4 x 5 s = 481 frames = 20.0 s, 4 x 7 s Hard picture = 583 frames = 24.3 s; the form trims to it and shows it. No
   opening or closing frame (not tested).
-int8 attention stays limited to reference, opening frame and lip-sync for Singularity (the older per-mode rule); text and
-first + last long takes use standard or Sage.
+int8 attention works in every Singularity mode (user decision 2026-11-29; until then it was limited to reference,
+opening frame and lip-sync, although the lab's long takes used it in text and first + last too).
 App runs 2026-11-29 (test copy, queued from the form, God, 1 MP 16:9, Hard picture; inputs taken from the lab's 9 x 7 s
 café take `0316cb18`):
 - First + last 3 x 7 s (job `0d8d4783`, standard attention): opening frame 0 and the take's part ends (frames 174, 310,

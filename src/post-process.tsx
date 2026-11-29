@@ -55,12 +55,24 @@ function h3DetailWarnings(source: SourceSize | null) {
   return warnings
 }
 const LONG_SIDES = [1920, 2560]
+// User decision 2026-11-29: nothing is refused; where a request goes past what the lab measured on the RTX 3080, the sheet
+// says so (mirrors backend/post_process.py post_warnings and MAX_SOURCE).
+function postMeasuredNotes(source: SourceSize | null, operation: PostOperation, method: string, fpsTarget: number) {
+  if (!source) return []
+  const pixels = source.width * source.height
+  const notes: string[] = []
+  const measured: Record<string, [number, string]> = { rife: [2560 * 1456, '2560x1456'], fsr3: [2560 * 1456, '2560x1456'], gan: [1920 * 1080, '1920x1080'], rtx: [1920 * 1080, '1920x1080'], film: [1632 * 928, '1632x928'] }
+  const limit = measured[method]
+  if (limit && pixels > limit[0]) notes.push(`${POST_METHOD_LABELS[method] || method} נמדד במעבדה על מקורות עד ${limit[1]}; זה ${source.width}x${source.height}${method === 'film' ? ' (ב־2560 FILM גלש מעבר ל־10GB ורץ לאט מאוד)' : ''}`)
+  if (operation === 'interpolate' && fpsTarget > 0 && (source.duration > 5.3 || pixels > 1632 * 928)) notes.push('60/120 fps נמדד על קליפים של עד 5.2 שניות ב־1632x928; קליפ ארוך או גדול רץ בחלקים קצרים (יותר זמן)')
+  return notes
+}
 // RIFE 60 / 120 fps (issue #52): RIFE x5, 60 keeps every second frame. Tested on 24 fps clips of up to 5.2 s at 1632x928;
 // the server refuses anything else with the reason.
 const RIFE_RATES = [
-  { id: 0, label: '×2 · 48 fps', detail: 'הרגיל · כל קליפ עד 30fps' },
-  { id: 60, label: '60 fps', detail: 'חלק מאוד · כ־40 שניות לשוט · קליפ 24fps עד 5.2 שניות' },
-  { id: 120, label: '120 fps', detail: 'הכי חלק · כ־40 שניות לשוט · קליפ 24fps עד 5.2 שניות' },
+  { id: 0, label: '×2', detail: 'הרגיל · כפול מהקצב של הקליפ (24 → 48)' },
+  { id: 60, label: '60 fps', detail: 'חלק מאוד · כ־40 שניות לשוט של 5 שניות · כל קליפ' },
+  { id: 120, label: '120 fps', detail: 'הכי חלק · כ־40 שניות לשוט של 5 שניות · כל קליפ' },
 ]
 const UPLOAD_ACCEPT = 'video/mp4,video/quicktime,video/webm,video/x-matroska'
 
@@ -211,7 +223,8 @@ export function PostProcessSheet({ job, operation: initialOperation, csrf, visua
       </label>}
       {detailSheet && h3DetailWarnings(source).map(text => <p key={text} className="post-sheet-error" role="note">⚠ {text}</p>)}
       {detailSheet ? <p className="post-sheet-note">H3 מצייר מחדש פרטים (בד, עור, עיניים, שיער) ושומר על התנועה, הפנים, השפתיים והסאונד. עובד על כל וידאו: הכי טוב אחרי הגדלה ל־1920 (RTX VSR). כ־5.5 דקות לשוט של 5 שניות ב־1920. קצב פריימים אחר מומר ל־24fps, ו־H3 צריך 17n+5 פריימים, אז לפעמים כמה פריימים בסוף נחתכים. מודל: Pika (Turbo v4 לקליפי ליפ־סינק של Turbo v4).</p>
-      : <p className="post-sheet-note">קליפים ארוכים עוברים בחלקים בתוך עבודה אחת ומחוברים בסוף (RTX VSR ו־FSR 3 בלי חלוקה). מקורות עד 30fps: הגדלה עד 1080p, החלקה עם RIFE ו־FSR 3 גם על קליפים מוגדלים עד 2560 (FILM עד 1.5MP; Lanczos גם על 60fps). אפשר להגדיל קליפ אחרי החלקת תנועה: Lanczos, או Real-ESRGAN עד 1.5MP.{visualEnhancer && ' RTX VSR ו־FSR 3 רצים ב־Visual Enhancer שלך, על קליפים מקוריים בלבד (לא אחרי החלקה).'}</p>}
+      : <><p className="post-sheet-note">בלי הגבלות גודל, קצב פריימים או אורך: קליפים ארוכים או גדולים עוברים בחלקים בתוך עבודה אחת ומחוברים בסוף (RTX VSR ו־FSR 3 בלי חלוקה). אפשר להגדיל ולהחליק גם קליפ שכבר הוגדל או הוחלק.</p>
+        {postMeasuredNotes(source, operation, method, fpsTarget).map(text => <p key={text} className="post-sheet-error" role="note">⚠ {text}</p>)}</>}
       {error && <p className="post-sheet-error" role="alert">{error}</p>}
       <div className="app-modal-actions"><button type="button" onClick={onClose} disabled={busy}>ביטול</button><button type="submit" className="confirm" disabled={busy}>{busy ? (external ? 'מעלה…' : 'מוסיף…') : 'הוסף לתור'}</button></div>
     </form>

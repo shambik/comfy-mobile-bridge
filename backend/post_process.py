@@ -82,9 +82,15 @@ def single_run_frames(method: str, width: int, height: int) -> int | None:
     return max(TESTED_MAX_FRAMES, WHOLE_RUN_PIXEL_FRAMES // (width * height))
 
 
-def chunk_plan(method: str, operation: str, frames: int, width: int = 736, height: int = 1280) -> list[dict]:
-    """The chunks of a long clip ({start, count, borrow}); empty when one run covers it."""
+def chunk_plan(method: str, operation: str, frames: int, width: int = 736, height: int = 1280,
+               multiplier: int = 2) -> list[dict]:
+    """The chunks of a long clip ({start, count, borrow}); empty when one run covers it. A RIFE xN run holds N/2
+    times the frames of a x2 run in RAM, so its chunks are sized from the one measured x5 run (issue #52: 124 frames at
+    1632x928)."""
     size = single_run_frames(method, width, height)
+    if size is not None and operation == "interpolate" and multiplier > 2:
+        # anchored to the measured RIFE x5 run: 124 frames at 1632x928 in one run (~50 at 2560x1440)
+        size = max(8, RIFE_HIGH_MAX_FRAMES * RIFE_HIGH_MAX_PIXELS * RIFE_HIGH_MULTIPLIER // (width * height * multiplier))
     if size is None or frames <= size:
         return []
     if operation == "interpolate":
@@ -109,7 +115,8 @@ def chunk_keep(options: dict, chunk: dict) -> int:
     n = chunk["count"]
     if options["operation"] == "upscale" or options["method"] == "fsr3":
         return n if options["operation"] == "upscale" else 2 * n
-    return 2 * n if chunk["borrow"] else 2 * n - 1
+    multiplier = int(options.get("multiplier") or 2)    # RIFE xN: (n - 1) * N + 1 frames, N per input through a seam
+    return multiplier * n if chunk["borrow"] else multiplier * (n - 1) + 1
 
 
 def probe_video(path: Path) -> dict:
@@ -147,33 +154,41 @@ def crop_percent(width: int, height: int, target_width: int, target_height: int)
     return round((1 - min(ratio, 1 / ratio)) * 100, 1)
 
 
+def post_warnings(method: str, width: int, height: int, fps: float) -> list[str]:
+    """Where a request goes past what the lab measured (user decision 2026-11-29: warn, never refuse)."""
+    warnings = []
+    if method in MAX_SOURCE and width * height > MAX_SOURCE[method][0]:
+        warnings.append(f"{METHOD_LABELS[method]} was measured on sources up to {MAX_SOURCE[method][1]}; this one is "
+                        f"{width}x{height}" + (" (FILM spilled past 10 GB at 2560x1456)" if method == "film" else ""))
+    if fps > INTERPOLATE_MAX_FPS:
+        warnings.append(f"measured on 24 and 30 fps sources; this one is {fps:g} fps")
+    return warnings
+
+
 def plan_post_process(source: dict, operation: str, method: str, long_side: int | None = None,
                       fps_target: int | None = None) -> dict:
-    """Check the request against the tested limits and return the stored options (raises ValueError)."""
+    """Plan the request and return the stored options (raises ValueError only for impossible requests). User decision
+    2026-11-29: no size, frame-rate or length limits on upscaling and smoothing; long or big clips run in chunks
+    inside the job, and what goes past the lab's measurements is recorded as warnings."""
     if operation not in METHODS:
         raise ValueError("Choose upscale or interpolate")
     if method not in METHODS[operation]:
         raise ValueError(f"{operation.capitalize()} supports: " + ", ".join(METHOD_LABELS[m] for m in METHODS[operation]))
     width, height, frames, fps = source["width"], source["height"], source["frames"], source["fps"]
-    pixels = width * height
-    if method in MAX_SOURCE:
-        max_pixels, max_label = MAX_SOURCE[method]
-        if pixels > max_pixels:
-            raise ValueError(f"{METHOD_LABELS[method]} was tested on sources up to {max_label}; this one is {width}x{height}")
-        if method == "rtx" and fps > INTERPOLATE_MAX_FPS:   # tested on 24 and 30 fps originals, never after smoothing
-            raise ValueError(f"RTX Video Super Resolution runs on original clips (24 or 30 fps), not on smoothed ones; "
-                             f"this one is {fps:g} fps")
+    if fps <= 0:
+        raise ValueError("The source has no frame rate")
     options = {"operation": operation, "method": method, "source_width": width, "source_height": height,
                "source_frames": frames, "source_fps": round(fps, 3), "source_duration": round(source["duration"], 3),
                "audio": bool(source["audio"])}
+    warnings = post_warnings(method, width, height, fps)
+    if warnings:
+        options["warnings"] = warnings
     if fps_target is not None:
         return _plan_rife_high_fps(options, operation, method, fps_target)
     chunks = chunk_plan(method, operation, frames, width, height)
     if chunks:
         options["chunks"] = chunks
     if operation == "interpolate":
-        if fps <= 0 or fps > INTERPOLATE_MAX_FPS:
-            raise ValueError(f"Smoothing was tested on sources up to 30 fps; this one is {fps:g} fps")
         # FrameInterpolate adds a frame between each pair; FSR 3 also generates one after the last frame.
         options.update(width=width, height=height, fps=round(fps * 2, 3),
                        frames=frames * 2 if method == "fsr3" else frames * 2 - 1)
@@ -181,8 +196,6 @@ def plan_post_process(source: dict, operation: str, method: str, long_side: int 
         if long_side not in UPSCALE_LONG_SIDES:
             raise ValueError("Upscale targets: long side 1920 or 2560")
         target = upscale_size(width, height, long_side)
-        if target[0] * target[1] > UPSCALE_MAX_PIXELS:
-            raise ValueError("The target is larger than the tested 2560x1456")
         if target[0] <= width or target[1] <= height:
             raise ValueError(f"The source ({width}x{height}) is already at least that size")
         options.update(width=target[0], height=target[1], fps=round(fps, 3), frames=frames, long_side=long_side,
@@ -190,34 +203,57 @@ def plan_post_process(source: dict, operation: str, method: str, long_side: int 
     return options
 
 
+def rife_high_steps(fps: float, target: int) -> tuple[int, int | None]:
+    """RIFE multiplier and frame step that turn `fps` into exactly `target` (24 -> 120: x5 every frame; 24 -> 60: x5
+    every second frame, as tested in issue #52; 30 -> 60: x2). Without an exact pair up to x8, the multiplier that
+    reaches the target and None: the result is then resampled to the target rate."""
+    for multiplier in range(2, 9):
+        step = fps * multiplier / target
+        if step >= 1 and abs(step - round(step)) < 0.01:
+            return multiplier, round(step)
+    return max(2, min(8, -(-int(target) // max(1, int(fps))))), None
+
+
 def _plan_rife_high_fps(options: dict, operation: str, method: str, fps_target: int) -> dict:
-    """RIFE x5 (24 -> 120 fps); 60 fps keeps every second frame afterwards (issue #52)."""
+    """RIFE xN to 60 or 120 fps (issue #52: 24 fps clips up to 5.2 s at 1632x928 tested, x5). User decision 2026-11-29:
+    any source rate, length and size; long or big clips run in chunks sized for the multiplier."""
     if operation != "interpolate" or method != "rife":
         raise ValueError("60 and 120 fps are RIFE smoothing options")
     if fps_target not in RIFE_HIGH_FPS:
         raise ValueError("Choose 60 or 120 fps")
     width, height = options["source_width"], options["source_height"]
     frames, fps = options["source_frames"], options["source_fps"]
-    if abs(fps - RIFE_HIGH_SOURCE_FPS) > 0.01:
-        raise ValueError(f"60 and 120 fps were tested on 24 fps clips; this one is {fps:g} fps")
-    if frames > RIFE_HIGH_MAX_FRAMES:
-        raise ValueError(f"60 and 120 fps were tested on clips of up to {RIFE_HIGH_MAX_FRAMES} frames (5.2 s); "
-                         f"this one has {frames}")
-    if width * height > RIFE_HIGH_MAX_PIXELS:
-        raise ValueError(f"60 and 120 fps were tested on clips up to 1632x928; this one is {width}x{height}")
-    produced = (frames - 1) * RIFE_HIGH_MULTIPLIER + 1            # 124 -> 616 frames at 120 fps
-    keep_every = 120 // fps_target                                # 1 at 120 fps, 2 at 60 fps
-    options.update(width=width, height=height, fps=float(fps_target), fps_target=fps_target,
-                   multiplier=RIFE_HIGH_MULTIPLIER, graph_fps=round(fps * RIFE_HIGH_MULTIPLIER, 3),
-                   keep_every=keep_every, frames=-(-produced // keep_every))
+    if fps >= fps_target:
+        raise ValueError(f"The clip is already {fps:g} fps")
+    multiplier, keep_every = rife_high_steps(fps, fps_target)
+    tested = (abs(fps - RIFE_HIGH_SOURCE_FPS) <= 0.01 and frames <= RIFE_HIGH_MAX_FRAMES
+              and width * height <= RIFE_HIGH_MAX_PIXELS)
+    if not tested:
+        options.setdefault("warnings", []).append(
+            "60 and 120 fps were measured on 24 fps clips of up to 5.2 s at 1632x928")
+    produced = (frames - 1) * multiplier + 1
+    graph_fps = round(fps * multiplier, 3)
+    options.update(width=width, height=height, fps=float(fps_target), fps_target=fps_target, multiplier=multiplier,
+                   graph_fps=graph_fps, keep_every=keep_every or 0,
+                   frames=-(-produced // keep_every) if keep_every else round(produced * fps_target / graph_fps))
+    chunks = chunk_plan(method, operation, frames, width, height, multiplier)
+    if chunks:
+        options["chunks"] = chunks
     return options
 
 
+def needs_rate_step(options: dict) -> bool:
+    """Whether the smoothed clip still needs its rate step to reach 60 / 120 fps (decimate_command)."""
+    return bool(options.get("fps_target")) and float(options.get("graph_fps") or 0) != float(options["fps"])
+
+
 def decimate_command(options: dict, source: Path, out: Path) -> list[str]:
-    """FFmpeg command that keeps every `keep_every`-th frame of the RIFE x5 clip (CPU only; sound copied)."""
-    every, fps = int(options["keep_every"]), float(options["fps"])
+    """FFmpeg command that brings the RIFE xN clip to the target rate: every `keep_every`-th frame (exact), or a
+    resample to the target when no exact step exists (CPU only; sound copied)."""
+    every, fps = int(options.get("keep_every") or 0), float(options["fps"])
+    rate = f"select='not(mod(n,{every}))',setpts=N/({fps:g}*TB)" if every else f"fps={fps:g}"
     command = ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-vf",
-               f"select='not(mod(n,{every}))',setpts=N/({fps:g}*TB)", "-r", f"{fps:g}", "-fps_mode", "cfr",
+               rate, "-r", f"{fps:g}", "-fps_mode", "cfr",
                "-c:v", "libx264", "-crf", "12", "-preset", "medium", "-pix_fmt", "yuv420p"]
     command += ["-c:a", "copy"] if options.get("audio") else ["-an"]
     return [*command, "-movflags", "+faststart", str(out)]
@@ -238,7 +274,7 @@ def chunk_cut_command(options: dict, chunk: dict, source: Path, out: Path) -> li
 def chunk_join_command(options: dict, parts: list[Path], source: Path, output: Path) -> list[str]:
     """FFmpeg command that joins processed chunks: each chunk's kept frames in order, at the target frame rate,
     cropped to the target for RTX VSR (VE renders at the source's shape), with the source's own sound."""
-    fps = float(options["fps"])
+    fps = float(options.get("graph_fps") or options["fps"])   # 60 / 120 fps: joined at the RIFE rate, stepped after
     keeps = [chunk_keep(options, chunk) for chunk in options["chunks"]]
     crop = ""
     if options["method"] == "rtx":
@@ -560,7 +596,7 @@ def post_title(options: dict, source_prompt: str) -> str:
 
 UPLOAD_TYPES = {"video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm", "video/x-matroska": ".mkv"}
 UPLOAD_MAX_BYTES = 500 * 1024 * 1024
-UPLOAD_MAX_SECONDS = 60.0
+UPLOAD_MAX_SECONDS = 600.0   # user decision 2026-11-29: long clips run in chunks; was 60 s
 
 
 def prepare_upload(raw: Path, target: Path) -> dict:

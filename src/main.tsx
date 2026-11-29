@@ -2685,8 +2685,8 @@ function JobCard({ job, assignment, csrf, index, total, selectedOrder, onSelect,
         {job.status === 'queued' && <><button onClick={onUp} disabled={index === 0}><ArrowUp size={17} /></button><button onClick={onDown} disabled={index === (total || 0) - 1}><ArrowDown size={17} /></button></>}
         {job.video_url && <><a href={job.video_url} download><Download size={17} /> הורדה</a><button onClick={share}><Link2 size={17} /> שיתוף</button></>}
         {job.status === 'completed' && <LastFrameControl sourceType="job" sourceId={job.id} csrf={csrf} videoUrl={job.video_url} />}
-        {onPostProcess && (engine !== 'post' || job.mode === 'upscale' || job.mode === 'edit') && <button className="post-button" onClick={() => onPostProcess('interpolate')}><Gauge size={15} /> החלקת תנועה</button>}
-        {onPostProcess && (engine !== 'post' || job.mode === 'interpolate' || job.mode === 'edit' || job.workflow_variant === 'h3detail') && <button className="post-button" onClick={() => onPostProcess('upscale')}><Sparkles size={15} /> הגדלה</button>}
+        {onPostProcess && <button className="post-button" onClick={() => onPostProcess('interpolate')}><Gauge size={15} /> החלקת תנועה</button>}
+        {onPostProcess && <button className="post-button" onClick={() => onPostProcess('upscale')}><Sparkles size={15} /> הגדלה</button>}
         {onPostProcess && canAddH3Detail(job) && <button className="post-button" onClick={() => onPostProcess('detail')}><Sparkles size={15} /> פרטים H3</button>}
         {onSwap && <button className="post-button" onClick={onSwap}><Users size={15} /> החלפת דמות</button>}
         {onEdit && <button className="post-button" onClick={onEdit}><Wand2 size={15} /> עריכה</button>}
@@ -2786,7 +2786,7 @@ const ATTENTION_MODES_BY_ENGINE: Record<Engine, AttentionMode[]> = {
 // Mirrors backend/generation.py INT8_ATTENTION_TESTED: int8 is offered only where the lab tested it.
 const INT8_MODES_BY_ENGINE: Partial<Record<Engine, string[]>> = {
   turbo: ['opening', 'lip_sync', 'frames'],
-  singularity: ['reference', 'opening', 'lip_sync'],
+  singularity: ['text', 'opening', 'closing', 'frames', 'reference', 'lip_sync'],   // user 2026-11-29: no int8 limit on Singularity
   ltx: ['lip_sync', 'opening', 'frames'],
 }
 

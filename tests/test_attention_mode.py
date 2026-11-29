@@ -70,12 +70,15 @@ class AttentionSettingsTests(unittest.TestCase):
                   ("singularity", "reference", 8, {"megapixels": 1.5, "aspect_ratio": "9:16"}),
                   ("singularity", "opening", 8, {"megapixels": 1.5, "aspect_ratio": "9:16"}),
                   ("singularity", "lip_sync", 8, {"megapixels": 1.5, "aspect_ratio": "9:16"}),
+                  # user decision 2026-11-29: no int8 limit on Singularity
+                  ("singularity", "frames", 8, {"megapixels": 1.5, "aspect_ratio": "9:16"}),
+                  ("singularity", "text", 8, {"megapixels": 1, "aspect_ratio": "16:9"}),
+                  ("singularity", "closing", 8, {"megapixels": 1, "aspect_ratio": "16:9"}),
                   ("ltx", "lip_sync", None, {}), ("ltx", "opening", None, {}), ("ltx", "frames", None, {})]
         for engine, mode, steps, extra in tested:
             settings = normalize_generation_settings(mode, engine, steps, attention_mode="int8", **extra)
             self.assertEqual(settings.attention_mode, "int8", (engine, mode))
         untested = [("turbo", "text", 6, {}), ("turbo", "reference", 6, {}),
-                    ("singularity", "frames", 8, {"megapixels": 1.5, "aspect_ratio": "9:16"}),
                     ("ltx", "text", None, {}), ("ltx", "closing", None, {}), ("ltx", "reference", None, {"aspect_ratio": "16:9"}),
                     ("pika", "opening", None, {}), ("standard", "reference", 20, {}),
                     ("spectrum", "text", 16, {}), ("fused_sla", "text", 4, {}), ("omni", "reference", None, {})]
