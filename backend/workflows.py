@@ -959,6 +959,37 @@ def long_take_master_part(cuts: list[str], part: int) -> int | None:
     return None
 
 
+# Issue #91, app test 2026-11-30: the first frames of a cut-back part showed a reference picture (Picture 1, the man's sheet
+# crop) for 2 frames and cross-faded into the right wide over 4 more (f350-355 of 661); the close-up cut was clean. The
+# worker removes the first CUTBACK_TRIM_FRAMES of every cut-back part from the joined video (picture and sound): at a
+# hard cut that is invisible.
+CUTBACK_TRIM_FRAMES = 8
+
+
+def long_take_part_starts(parts: int, continuity: str, part_seconds: int, cuts: list[str] | None = None) -> list[int]:
+    """The frame where each part starts in the joined take (a continued part's carried frames are not repeated)."""
+    frames = long_take_frames(parts, continuity, part_seconds, cuts)
+    carried = LONG_TAKE_CONTINUITY[continuity][1]
+    cuts = cuts or []
+    starts, position = [], 0
+    for index, length in enumerate(frames):
+        starts.append(position)
+        cut = index == 0 or (index < len(cuts) and cuts[index] != "continue")
+        position += length if cut else length - carried
+    return starts
+
+
+def cutback_trim_command(source: Path, out: Path, ranges: list[tuple[int, int]], fps: float = 24.0) -> list[str]:
+    """FFmpeg command that drops the given [start, end) frame ranges from picture and sound."""
+    video = "+".join(f"between(n,{a},{b - 1})" for a, b in ranges)
+    audio = "+".join(f"between(t,{a / fps:.4f},{(b - 0.5) / fps:.4f})" for a, b in ranges)
+    return ["ffmpeg", "-v", "error", "-y", "-i", str(source),
+            "-vf", f"select='not({video})',setpts=N/({fps:g}*TB)", "-af", f"aselect='not({audio})',asetpts=N/SR/TB",
+            "-r", f"{fps:g}", "-fps_mode", "cfr",   # without it FFmpeg wrote 25 fps and duplicated frames
+            "-c:v", "libx264", "-crf", "12", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k",
+            "-movflags", "+faststart", str(out)]
+
+
 MASTER_FRAME_NODE = "147"   # LoadImage for the automatic master frame (reference images use 137-145)
 
 

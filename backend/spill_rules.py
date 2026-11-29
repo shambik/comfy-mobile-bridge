@@ -75,14 +75,16 @@ class StepClock:
         self.since: float | None = None
 
     def feed(self, step: int, total: int, now: float) -> float:
-        """Seconds the current step has run (0 when there is no real step)."""
-        if total <= 0:
+        """Seconds the current step has run (0 when there is no real step). A finished sampler (step == total) is not
+        a running step: after it the job decodes, saves, joins or loads the next batch (issue #91: a finished 8/8 was
+        timed through 7.5 min of decode and batch loading and cancelled a healthy long take)."""
+        if total <= 0 or step >= total:
             self.key, self.since = None, None
             return 0.0
         key = (int(step), int(total))
         if key != self.key:
             self.key, self.since = key, now
-        return now - (self.since or now)
+        return now - (now if self.since is None else self.since)
 
 
 def rule_cancel_reason(*, step_seconds: float, step: int, total: int, limit: int, single_short_job: bool,

@@ -751,6 +751,42 @@ café take `0316cb18`):
   soundtrack is the voice track (correlation 0.999); joins +0.8 / +5.1 / +5.2 % sharpness; the batch boundary
   (frame 362) is the take's largest frame change (2.0 against 1.72), which is his arm lowering the cup there, not a jump.
 
+**Per-part cuts and the automatic master frame** (issue #91; "איך כל חלק מתחיל" under the long-take buttons). Each part
+after the first starts one of three ways:
+- **Continue** (default): picks up from the previous part (Visual continuity or Hard picture).
+- **Cut**: a hard cut, nothing carried (Context-Loop `context_length` and `audio_context_length` 0), for a close-up or
+  another angle; the part renders a first part's length. Every mode.
+- **Cut back to the wide**: a hard cut back (reference mode, up to 8 of your own pictures). Before that part the bridge
+  starts a new batch inside the job, takes the last frame of the latest wide part (the master frame), saves it at
+  ~0.33 MP like the lab's 768x436 frame and adds it as the last reference picture for the rest of the take. The cut back
+  and the wide parts after it get a line naming it ("<Picture N> is the exact wide shot this moment cuts back to...").
+  With a layout picture, close-up parts get a layout line that keeps the place but not the framing (the first lab
+  close-up came out wide because the line locked the framing to the layout still).
+Lab 2026-11-25 ("Cut back in one Context-Loop take", fix 2c): wide -> close-up -> back -> continue, 7 s parts at 1632x928,
+Hard picture, 4 small pictures (two face crops 0.24/0.31 MP, the layout still and the master frame at 768x436, ref size
+match): 27 min, ~88-90 s/step, no spill, right scene on return with a slight flicker, camera held. With 4 full-size
+pictures the same take spilled.
+App runs 2026-11-30 (test copy; queued from the form, then re-queued with the same options):
+- God, int8, 1632x928, Hard picture, 4 x 7 s wide -> close-up -> back -> continue, the two sheets with faces marked and
+  the café still as layout (0.87 MP, plus the master frame 766x436): 27.5 s (661 frames) in 54 min, VRAM 9.9 GB, RAM
+  51 GB, no spill. The master frame was part 1's last frame; the return matched it (pixel difference 8 against 45-93
+  for other shots), the close-up cut was clean. The first frames of the cut back showed the man's sheet picture for
+  2 frames and cross-faded into the wide over 4 more, so the worker now drops the first 8 frames of every cut-back
+  part from the joined video (picture and sound; at a hard cut that is invisible): 653 frames, clean cut.
+- PRISM + Pika sampler, int8, 1344x768, 3 x 5 s wide -> close-up -> back: 15.2 s (364 frames after the trim) in 11 min,
+  VRAM 9.5 GB, no spill, a clean cut back to the right wide.
+Three earlier runs of the first take were cancelled by the spill rules although the GPU was healthy (85-88 s/step);
+fixed here, see HARDWARE_AND_VRAM.md "Spill rules".
+
+**PRISM** (issue #91, model choice "PRISM" next to Pruned and Full). `PRISM_DMAD_PDMD_int8` (Singularity x 10Eros-Max merge),
+run as its author recommends: no speed or People LoRA (so no trigger word), euler/beta57, shift 12/3, 8 steps; the app
+applies those whatever the advanced panel says. The Pika sampler (6 fixed steps) stays available as a speed option; the
+Pika LoRA on top made it softer and is not offered with PRISM. Lab 2026-11-25 ("PRISM engine test", 5 s at 1.5 MP, same
+prompt, inputs and seed as God): 413-456 s vs God 423-464 s, about 2x the motion, crisper, brighter scenes in text mode,
+lip-sync follows the voice; with the Pika sampler 346 s (23 % faster). The model is a hard link of the lab's file in the
+app's `diffusion_models` (the same file, nothing copied). The default stays Singularity Pruned until the user picks one;
+the side-by-side God/PRISM comparison is `state/test-renders/prism_vs_god_side_by_side.mp4`.
+
 **Picture roles: face crops and the layout picture** (issue #86, Singularity reference mode; "תפקיד לכל תמונה" under
 the reference pictures). Each picture gets a role:
 - **Full**: sent as uploaded (as before; H3 scales the short edge down to 2048 with ref size "max", or to the output

@@ -44,7 +44,7 @@ from .workflows import (long_take_info, long_take_saved_count, long_take_saved_p
                         spectrum_workflow, standard_workflow, turbo_workflow,
                         LONG_TAKE_MODE_NODE_CLASSES, LONG_TAKE_NODE_CLASSES, LONG_TAKE_PART_SECONDS, MEMORY_NODE_CLASSES, apply_memory_nodes,
                         LONG_TAKE_SMALL_BATCH_PARTS, long_take_rest_after, add_master_frame, long_take_batch_first,
-                        long_take_master_part,
+                        long_take_master_part, long_take_part_starts, cutback_trim_command, CUTBACK_TRIM_FRAMES,
                         long_take_batches, long_take_parts, long_take_workflow)
 
 
@@ -1290,6 +1290,9 @@ class QueueWorker:
         # cancel under the step limits unless the job has "No limits". After a spill or a rule cancel ComfyUI
         # restarts before the next job.
         step_state = {"step": 0, "total": 0}
+        # The spill rules time the sampler's own steps only (issue #91: a resumed long-take batch's frame-loading bar,
+        # 300/350, overwrote the step and a healthy 88 s/step batch was canceled as "step 300/350 ran 453 s").
+        sampler_state = {"step": 0, "total": 0}
         spill_watch, step_clock = SpillWatch(), StepClock()
         try:
             skin_parts = int((json.loads(job.get("skin_options_json") or "null") or {}).get("parts") or 1)
@@ -1356,6 +1359,14 @@ class QueueWorker:
                 fraction = min(1.0, max(0.0, value / total))
                 step = min(total, max(0, int(round(value))))
                 step_state["step"], step_state["total"] = step, total
+                progress_node = str(data.get("node")) if data.get("node") is not None else None
+                # Context-Loop runs later parts as an expanded copy of the loop: the sampler then reports as
+                # "<prefix>.14" (ComfyUI GraphBuilder ids), so the last segment names it.
+                if progress_node is None or progress_node.rsplit(".", 1)[-1] == SAMPLER_NODE_ID:
+                    sampler_state["step"], sampler_state["total"] = step, total
+                seen = runtime.setdefault("progress_nodes", [])
+                if progress_node and progress_node not in seen and len(seen) < 40:
+                    seen.append(progress_node)   # which nodes reported progress (run details, for diagnosis)
                 sample_elapsed = max(0.0, time.monotonic() - sampling_started)
                 step_eta = ((total - value) * sample_elapsed / value) if value > 0 else None
                 candidates = [eta for eta in (step_eta, historical_eta) if eta is not None]
@@ -1389,6 +1400,7 @@ class QueueWorker:
                 batch_ram_mib = 0
                 if batch_index:  # the next batch of the same take: a new prompt
                     prompt_id = None
+                    sampler_state["step"], sampler_state["total"] = 0, 0   # nothing timed until its sampler runs
                 first_part = long_take_batch_first(batch_graph)
                 if first_part and first_part in cut_breaks:
                     master_frame = await self._long_take_master_frame(job, long_take["run"], part_cuts, first_part)
@@ -1503,10 +1515,10 @@ class QueueWorker:
                         elif not spilling and spill_state.get("active"):
                             spill_state.update(active=False, longest_seconds=round(spill_watch.longest))
                             update_job(job["id"], runtime=runtime)
-                    step_seconds = step_clock.feed(step_state["step"], step_state["total"], rule_now)
+                    step_seconds = step_clock.feed(sampler_state["step"], sampler_state["total"], rule_now)
                     if not no_limits:
                         reason = rule_cancel_reason(
-                            step_seconds=step_seconds, step=step_state["step"], total=step_state["total"],
+                            step_seconds=step_seconds, step=sampler_state["step"], total=sampler_state["total"],
                             limit=rule_step_limit, single_short_job=single_short_job,
                             running_seconds=rule_now - started)
                         if reason:
@@ -1567,6 +1579,8 @@ class QueueWorker:
                 await asyncio.sleep(5)
             if not video:
                 raise RuntimeError("ComfyUI completed but no MP4 was found")
+            if long_take and cut_breaks:
+                await self._trim_cutback_heads(video, long_take, part_cuts, skin_options or {})
             if job["engine"] == "post" and post_options and needs_rate_step(post_options):
                 # RIFE 60 fps (issue #52): the graph made 120 fps; keep every second frame, on the CPU.
                 await self._decimate_output(video, post_options)
@@ -1669,6 +1683,20 @@ class QueueWorker:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
             pass
+
+    async def _trim_cutback_heads(self, video, long_take: dict, cuts: list[str], options: dict) -> None:
+        """Issue #91: drop the first frames of every cut-back part (a reference-picture flash at the hard cut)."""
+        starts = long_take_part_starts(long_take["parts"], options.get("continuity") or "visual",
+                                       int(options.get("part_seconds") or LONG_TAKE_PART_SECONDS), cuts)
+        ranges = [(starts[index], starts[index] + CUTBACK_TRIM_FRAMES) for index, cut in enumerate(cuts) if cut == "cutback"]
+        video = Path(video)
+        part = video.with_name(video.stem + "_trim_part.mp4")
+        out = await asyncio.to_thread(subprocess.run, cutback_trim_command(video, part, ranges),
+                                      capture_output=True, text=True, timeout=900)
+        if out.returncode or not part.is_file():
+            part.unlink(missing_ok=True)
+            raise RuntimeError("Could not trim the cut back: " + (out.stderr.strip().splitlines() or ["unknown"])[-1])
+        part.replace(video)
 
     async def _long_take_master_frame(self, job: dict, run: str, cuts: list[str], part: int) -> tuple[str, int]:
         """Issue #91: the last frame of the latest wide part before cut-back part `part`, saved small (~0.33 MP, like
