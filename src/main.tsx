@@ -19,7 +19,10 @@ type SkinTier = 'skin_god' | 'skin_balanced' | 'skin_max' | 'skin_app'
 type SkinMegapixels = 1 | 1.5
 type OmniMegapixels = 0.6 | 1 | 1.5
 type LongTakeContinuity = 'visual' | 'hard'
-type SkinOptions = { model: 'pruned' | 'full' | 'base'; speed_lora: 'tier' | 'ema600' | 'ref8' | 'ref_v01' | 'pika' | 'none'; flow?: 't8' | 'pika'; ref_size?: 'max' | 'match'; speed_strength: number; people_strength: number; shift_video: number; shift_audio: number; scheduler: 'beta' | 'beta57' | 'native_flow'; tail_steps: number; parts?: LongTakeParts; continuity?: LongTakeContinuity; part_seconds?: LongTakePartSeconds }
+type SkinOptions = { model: 'pruned' | 'full' | 'base'; speed_lora: 'tier' | 'ema600' | 'ref8' | 'ref_v01' | 'pika' | 'none'; flow?: 't8' | 'pika'; ref_size?: 'max' | 'match'; speed_strength: number; people_strength: number; shift_video: number; shift_audio: number; scheduler: 'beta' | 'beta57' | 'native_flow'; tail_steps: number; parts?: LongTakeParts; continuity?: LongTakeContinuity; part_seconds?: LongTakePartSeconds; ref_roles?: ReferenceRole[]; ref_crops?: (ReferenceCrop | null)[] }
+// Issue #86: per reference picture, its role and an optional marked area [x, y, w, h] (0-1).
+type ReferenceRole = 'full' | 'face' | 'layout'
+type ReferenceCrop = [number, number, number, number]
 // Singularity long take (issue #65): continuous parts through Context-Loop; 1 = one normal pass. Issue #84: up to 9
 // parts (more than 3 run as batches of 3 inside the job) of 5, 7 or 10 s (7 and 10 s get the memory nodes).
 type LongTakeParts = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
@@ -291,6 +294,76 @@ function MultiImageDropzone({ files, onChange, single = false }: { files: File[]
     <input type="file" multiple accept="image/jpeg,image/png,image/webp" onChange={event => onChange(Array.from(event.target.files || []))} />
     {files.length ? <><ImageIcon size={24} /><strong>{files.length} תמונות רפרנס</strong><span>{single ? 'דף רפרנס אחד' : 'עד 9 תמונות'} · JPG, PNG או WebP</span><button type="button" aria-label="הסרת תמונות" onClick={event => { event.preventDefault(); event.stopPropagation(); onChange([]) }}><X size={17} /></button></> : <><ImageIcon size={24} /><strong>{single ? 'הוסף דף רפרנס' : 'הוסף תמונות רפרנס'}</strong><span>{single ? 'תמונה אחת בלבד' : 'אפשר לבחור עד 9 תמונות'}</span></>}
   </label>
+}
+
+// Issue #86: small reference pictures. Face = the marked face view of a sheet (or a portrait) sent at ~0.3 MP; layout =
+// one picture of the place and the seats at ~0.33 MP; full = as uploaded. Lab 2026-11-25: small pictures fit more
+// references on 10 GB and make every step faster; 4 full-size pictures spilled a 7 s part.
+const REFERENCE_ROLE_AREA: Record<ReferenceRole, number> = { full: 0, face: 300_000, layout: 335_000 }
+const REFERENCE_ROLE_LABEL: Record<ReferenceRole, string> = { full: 'מלאה', face: 'פנים', layout: 'מיקום' }
+const LONG_TAKE_PICTURE_LIMIT_MP = 1.5
+
+function referencePixels(size: [number, number] | undefined, role: ReferenceRole, crop: ReferenceCrop | null, outputArea: number, refSize: 'max' | 'match'): number {
+  if (!size) return 0
+  const width = size[0] * (crop ? crop[2] : 1), height = size[1] * (crop ? crop[3] : 1)
+  const area = width * height
+  if (role !== 'full') return Math.min(area, REFERENCE_ROLE_AREA[role])
+  if (refSize === 'match') return Math.min(area, outputArea)
+  const short = Math.min(width, height)
+  return short > 2048 ? area * (2048 / short) ** 2 : area   // "max": H3 scales the short edge down to 2048
+}
+
+function ReferenceRolesPanel({ files, roles, crops, onRoles, onCrops, outputArea, refSize, longTake }: { files: File[]; roles: ReferenceRole[]; crops: (ReferenceCrop | null)[]; onRoles: (roles: ReferenceRole[]) => void; onCrops: (crops: (ReferenceCrop | null)[]) => void; outputArea: number; refSize: 'max' | 'match'; longTake: boolean }) {
+  const urls = useMemo(() => files.map(file => URL.createObjectURL(file)), [files])
+  useEffect(() => () => urls.forEach(url => URL.revokeObjectURL(url)), [urls])
+  const [sizes, setSizes] = useState<Record<number, [number, number]>>({})
+  const [editing, setEditing] = useState<number | null>(null)
+  const [draft, setDraft] = useState<{ x: number; y: number; x2: number; y2: number } | null>(null)
+  useEffect(() => { setSizes({}); setEditing(null) }, [files])
+  const totalMp = files.reduce((sum, _, index) => sum + referencePixels(sizes[index], roles[index] ?? 'full', crops[index] ?? null, outputArea, refSize), 0) / 1_000_000
+  // One layout picture at most: choosing layout here turns the previous one back to full.
+  const setRole = (index: number, role: ReferenceRole) => onRoles(files.map((_, i) => i === index ? role : (role === 'layout' && roles[i] === 'layout' ? 'full' : roles[i] ?? 'full')))
+  const setCrop = (index: number, crop: ReferenceCrop | null) => onCrops(files.map((_, i) => i === index ? crop : crops[i] ?? null))
+  const point = (event: React.PointerEvent<HTMLDivElement>) => {
+    const box = event.currentTarget.getBoundingClientRect()
+    return { x: Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)), y: Math.min(1, Math.max(0, (event.clientY - box.top) / box.height)) }
+  }
+  const rectStyle = (crop: ReferenceCrop) => ({ left: `${crop[0] * 100}%`, top: `${crop[1] * 100}%`, width: `${crop[2] * 100}%`, height: `${crop[3] * 100}%` })
+  const draftCrop: ReferenceCrop | null = draft ? [Math.min(draft.x, draft.x2), Math.min(draft.y, draft.y2), Math.abs(draft.x2 - draft.x), Math.abs(draft.y2 - draft.y)] : null
+  const shownCrop = editing !== null ? (draftCrop || crops[editing] || null) : null
+  return <div className="reference-roles">
+    <div className="setting-title"><span>תפקיד לכל תמונה</span><small dir="ltr">{totalMp.toFixed(2)} MP</small></div>
+    <div className="reference-role-grid">
+      {files.map((file, index) => {
+        const role = roles[index] ?? 'full', crop = crops[index] ?? null
+        return <div key={`${file.name}-${index}`} className={`reference-role-tile ${editing === index ? 'editing' : ''}`}>
+          <div className="reference-role-thumb">
+            <img src={urls[index]} alt={`Picture ${index + 1}`} onLoad={event => { const image = event.currentTarget; setSizes(current => ({ ...current, [index]: [image.naturalWidth, image.naturalHeight] })) }} />
+            {crop && <i style={rectStyle(crop)} />}
+            <b dir="ltr">{`<Picture ${index + 1}>`}</b>
+          </div>
+          <div className="reference-role-buttons">{(['full', 'face', 'layout'] as ReferenceRole[]).map(value => <button key={value} type="button" className={role === value ? 'active' : ''} aria-pressed={role === value} onClick={() => setRole(index, value)}>{REFERENCE_ROLE_LABEL[value]}</button>)}</div>
+          <div className="reference-role-actions">
+            <button type="button" onClick={() => { setEditing(editing === index ? null : index); setDraft(null) }}>{editing === index ? 'סיום סימון' : crop ? 'שינוי אזור' : 'סמן אזור'}</button>
+            {crop && <button type="button" onClick={() => setCrop(index, null)}>נקה</button>}
+            <small dir="ltr">{sizes[index] ? `${(referencePixels(sizes[index], role, crop, outputArea, refSize) / 1_000_000).toFixed(2)} MP` : ''}</small>
+          </div>
+        </div>
+      })}
+    </div>
+    {editing !== null && files[editing] && <div className="reference-crop-editor">
+      <small>גררו מלבן סביב הפנים (או האזור שרוצים לשלוח). רק האזור המסומן יישלח.</small>
+      <div className="reference-crop-canvas"
+        onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); const at = point(event); setDraft({ x: at.x, y: at.y, x2: at.x, y2: at.y }) }}
+        onPointerMove={event => { if (!draft) return; const at = point(event); setDraft({ ...draft, x2: at.x, y2: at.y }) }}
+        onPointerUp={() => { if (draftCrop && draftCrop[2] > 0.03 && draftCrop[3] > 0.03) setCrop(editing, draftCrop); setDraft(null) }}>
+        <img src={urls[editing]} alt="" draggable={false} />
+        {shownCrop && <i style={rectStyle(shownCrop)} />}
+      </div>
+    </div>}
+    <p className="setting-note"><b>פנים</b>: סמנו את הפנים בדף הדמות, או העלו פורטרט; נשלח קטן (≈0.3 MP). דף שלם מקטין כל פנים ומאבד דמיון. <b>מיקום</b>: תמונה אחת של המקום, השולחן ומי יושב איפה (≈0.33 MP); כל חלק בפרומפט מקבל שורה שהמקום, התאורה והמקומות נשארים כמו בה, אם הוא לא מזכיר אותה כבר. <b>מלאה</b>: כמו שהועלתה.</p>
+    {longTake && totalMp > LONG_TAKE_PICTURE_LIMIT_MP && <p className="setting-note warning-note">סה״כ <span dir="ltr">{totalMp.toFixed(2)} MP</span> של תמונות לכל חלק: מעל ≈1.5 MP טייק ארוך עלול לזלוג (במעבדה 4 תמונות מלאות זלגו, 4 קטנות ≈1.2 MP עברו ומהר יותר). סמנו פנים או מיקום.</p>}
+  </div>
 }
 
 function VideoDropzone({ files, onChange }: { files: File[]; onChange: (files: File[]) => void }) {
@@ -679,6 +752,10 @@ function App() {
   const [confirming, setConfirming] = useState(false)
   const [referenceImages, setReferenceImages] = useState<File[]>([])
   const [referenceVideos, setReferenceVideos] = useState<File[]>([])
+  const [referenceRoles, setReferenceRoles] = useState<ReferenceRole[]>([])
+  const [referenceCrops, setReferenceCrops] = useState<(ReferenceCrop | null)[]>([])
+  // New pictures start as full, unmarked (issue #86)
+  useEffect(() => { setReferenceRoles(referenceImages.map(() => 'full')); setReferenceCrops(referenceImages.map(() => null)) }, [referenceImages])
   const [referenceAudio, setReferenceAudio] = useState<File | null>(null)
   const [lipSyncAudio, setLipSyncAudio] = useState<File | null>(null)
   const [lipSyncAudioDuration, setLipSyncAudioDuration] = useState<number | null>(null)
@@ -1149,7 +1226,9 @@ function App() {
   const longTakeAllowed = effectiveEngine === 'singularity' && mode === 'reference' && effectiveSkinTier !== 'skin_app'
   const longTakeParts: LongTakeParts = longTakeAllowed ? (preferences.skinOptions.parts ?? 1) : 1
   const longTakePartSeconds: LongTakePartSeconds = preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS
-  const effectiveSkinOptions: SkinOptions = { ...preferences.skinOptions, flow: skinPikaFlow ? 'pika' : 't8', parts: longTakeParts, part_seconds: longTakePartSeconds }
+  const referenceRolesUsed = mode === 'reference' && effectiveEngine === 'singularity' && referenceImages.length > 0 && (referenceRoles.some(role => role !== 'full') || referenceCrops.some(Boolean))
+  const effectiveSkinOptions: SkinOptions = { ...preferences.skinOptions, flow: skinPikaFlow ? 'pika' : 't8', parts: longTakeParts, part_seconds: longTakePartSeconds,
+    ref_roles: referenceRolesUsed ? referenceImages.map((_, index) => referenceRoles[index] ?? 'full') : [], ref_crops: referenceRolesUsed ? referenceImages.map((_, index) => referenceCrops[index] ?? null) : [] }
   const omniMegapixels: OmniMegapixels = preferences.omniMegapixels
   const fusedWorkflowHasFixedSteps = effectiveFusedWorkflow === 'i2v_fl2v' || effectiveFusedWorkflow === 'derope' || effectiveFusedWorkflow === 'dyrope'
   const generationSteps = effectiveEngine === 'omni'
@@ -2022,6 +2101,8 @@ function App() {
           {effectiveEngine !== 'ltx' && <VideoDropzone files={referenceVideos} onChange={setReferenceVideos} />}
           {effectiveEngine !== 'ltx' && <AudioDropzone file={referenceAudio} onChange={setReferenceAudio} disabled={isRecording} />}
         </div>
+        {effectiveEngine === 'singularity' && referenceImages.length > 0 && <ReferenceRolesPanel files={referenceImages} roles={referenceRoles} crops={referenceCrops} onRoles={setReferenceRoles} onCrops={setReferenceCrops}
+          outputArea={SKIN_SIZES[preferences.skinMegapixels][skinAspect][0] * SKIN_SIZES[preferences.skinMegapixels][skinAspect][1]} refSize={preferences.skinOptions.ref_size ?? 'max'} longTake={longTakeParts > 1} />}
         {effectiveEngine !== 'ltx' && <div className="recording-controls reference-recording-controls">
           {!isRecording ? <button type="button" className="record-button" onClick={() => { void startRecording('reference') }} disabled={sending}>
             <Mic size={17} /><span>הקלט אודיו לרפרנס</span><small>מיקרופון · עד 60 שניות</small>
@@ -2107,6 +2188,7 @@ function App() {
                   <div className="turbo-profile-toggle long-take-seconds">
                     {([5, 7, 10] as LongTakePartSeconds[]).map(value => <button key={value} type="button" disabled={value === 10 && preferences.skinMegapixels > 1} className={longTakePartSeconds === value ? 'active' : ''} aria-pressed={longTakePartSeconds === value} onClick={() => { setSkinOption('part_seconds', value); setDuration(longTakeParts * value) }}><strong dir="ltr">{value} s</strong><small>{value === 5 ? 'ברירת מחדל · נבדק' : value === 7 ? 'נבדק ב־1.5 MP · 9 חלקים' : 'רק 1 MP · נבדק עד 60 שנ׳'}</small></button>)}
                   </div>
+                  {longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels) !== null && <p className="setting-note long-take-estimate">זמן משוער: <b dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels) as number)}</b> · {longTakeParts} חלקים × <span dir="ltr">≈{LONG_TAKE_PART_MINUTES[longTakePartSeconds][preferences.skinMegapixels > 1 ? '1.5' : '1']} min</span> לחלק, לפי הריצות שנמדדו (God · int8, תמונות קטנות). תמונות מלאות, רמות אחרות או זליגה — יותר.</p>}
                   <div className="setting-title turbo-profile-title"><span>המשכיות בין החלקים</span><small>איך כל חלק ממשיך את הקודם</small></div>
                   <div className="turbo-profile-toggle">
                     {(['visual', 'hard'] as LongTakeContinuity[]).map(value => <button key={value} type="button" className={(preferences.skinOptions.continuity ?? 'visual') === value ? 'active' : ''} aria-pressed={(preferences.skinOptions.continuity ?? 'visual') === value} onClick={() => setSkinOption('continuity', value)}><strong dir="ltr">{value === 'visual' ? 'Visual continuity' : 'Hard picture'}</strong><small>{value === 'visual' ? 'ברירת מחדל · 22 פריימים מנחים · תנועה חופשית' : '39 פריימים נעולים · מעבר יציב יותר בסצנות כבדות · פחות תנועה'}</small></button>)}
@@ -2341,7 +2423,8 @@ function App() {
           {effectiveEngine === 'turbo' && mode !== 'reference' && <span>{preferences.turboProfile.toUpperCase()}</span>}
           <span>{encoderLabel(effectiveEncoder)}</span>
           <span>{generationSteps} סטפים</span>
-          <span>{calculatedResolution.id}</span><span>{h3Frames} frames</span>
+          <span>{calculatedResolution.id}</span><span>{effectiveEngine === 'singularity' && longTakeParts > 1 ? `${longTakeParts} × ${LONG_TAKE_PART_FRAMES[longTakePartSeconds]} frames` : `${h3Frames} frames`}</span>
+          {effectiveEngine === 'singularity' && longTakeParts > 1 && longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels) !== null && <span dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels) as number)}</span>}
           <span>{duration} שנ׳</span>
           {batch && <span>{paragraphCount} משימות</span>}
         </div>
@@ -2692,6 +2775,22 @@ const SKIN_SIZES: Record<SkinMegapixels, Record<'9:16' | '16:9', [number, number
 }
 const SKIN_DURATION: [number, number] = [2, 7]
 const LONG_TAKE_PART_SECONDS: LongTakePartSeconds = 5
+// Frames each long-take part renders (backend LONG_TAKE_PART_FRAMES, later parts; Hard picture 5 s parts 158).
+const LONG_TAKE_PART_FRAMES: Record<LongTakePartSeconds, number> = { 5: 141, 7: 175, 10: 260 }
+// Issue #86: minutes per long-take part, from the measured runs (God, int8; small pictures where noted):
+// 5 s 1 MP 2 parts 612 s (lab b08f8802); 5 s 1.5 MP 3 parts 29 min (lab 2026-11-20); 7 s 1 MP 4 parts 30.3 min
+// (app test 13aa2cfa, small pictures); 7 s 1.5 MP 9 parts ~2.3 h (lab h60); 10 s 1 MP 3 parts 38 min (lab r10x3).
+const LONG_TAKE_PART_MINUTES: Record<LongTakePartSeconds, Partial<Record<'1' | '1.5', number>>> = { 5: { '1': 5, '1.5': 10 }, 7: { '1': 7.5, '1.5': 15 }, 10: { '1': 13 } }
+
+function longTakeMinutes(parts: number, seconds: LongTakePartSeconds, megapixels: number): number | null {
+  const perPart = LONG_TAKE_PART_MINUTES[seconds][megapixels > 1 ? '1.5' : '1']
+  return perPart ? parts * perPart : null
+}
+
+function formatMinutes(minutes: number): string {
+  const rounded = Math.round(minutes)
+  return rounded >= 60 ? `${Math.floor(rounded / 60)} h ${rounded % 60} min` : `${rounded} min`
+}
 // Mirrors backend/generation.py OMNI_SIZES and OMNI_DURATION_RANGE.
 const OMNI_SIZES: Record<OmniMegapixels, Record<'9:16' | '16:9', [number, number]>> = {
   0.6: { '9:16': [576, 1024], '16:9': [1024, 576] },
@@ -2731,8 +2830,10 @@ function skinSetupParts(job: { workflow_variant?: string; mode?: string; skin_op
   const tail = options.tail_steps ? `, +${options.tail_steps} tail steps` : ''
   const sampler = options.flow === 'pika' ? `Sampler: Pika, ${job.steps ?? 6} steps`
     : `Sampler: T8 Dual-Clock ${options.scheduler || 'beta'}, ${job.steps ?? 8} steps${shift}${tail}`
+  const roles = Array.isArray(options.ref_roles) ? options.ref_roles : []
+  const pictures = roles.some(role => role !== 'full') ? [`Pictures: ${roles.map((role, index) => `${index + 1} ${role}`).join(', ')}`] : []
   const longTake = (options.parts ?? 1) > 1 ? [`Long take: ${options.parts} × ${options.part_seconds ?? LONG_TAKE_PART_SECONDS} s (Context-Loop${options.continuity === 'hard' ? ', Hard picture' : ''}${(options.part_seconds ?? LONG_TAKE_PART_SECONDS) >= 7 ? ', memory nodes' : ''})`] : []
-  return [model, `Speed LoRA: ${speed ? `${speed} ${options.speed_strength ?? 1}` : 'none'}`, `Realism LoRA: ${realism}`, sampler, ...longTake, 'Not Fused']
+  return [model, `Speed LoRA: ${speed ? `${speed} ${options.speed_strength ?? 1}` : 'none'}`, `Realism LoRA: ${realism}`, sampler, ...longTake, ...pictures, 'Not Fused']
 }
 
 // Mirrors long_take_parts() in backend/workflows.py: '---' lines separate parts; without them, blank lines do.

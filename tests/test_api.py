@@ -1,3 +1,4 @@
+import json
 import shutil
 import sqlite3
 import subprocess
@@ -274,6 +275,55 @@ class JobApiTests(unittest.TestCase):
             connection.close()
         self.assertEqual(sorted(row[0] for row in rows), [30, 63])
         self.assertTrue(any('"part_seconds": 7' in row[1] and '"parts": 9' in row[1] for row in rows))
+
+    def test_reference_roles_crop_the_pictures_and_add_the_layout_line(self):
+        # Issue #86: face crops and a layout picture; the stored prompt is the one the model gets.
+        from PIL import Image
+        uploads = Path(self.temp.name) / "uploads"
+        uploads.mkdir()
+        sources = []
+        for index, size in enumerate(((1344, 768), (1344, 768), (1920, 1080))):
+            path = uploads / f"picture{index}.png"
+            Image.new("RGB", size, (40 + index * 60, 40, 40)).save(path)
+            sources.append((str(path), path.name))
+        files = [("reference_images", (f"picture{i}.png", b"image-placeholder", "image/png")) for i in range(3)]
+        two = "subject_definitions:\n<Subject 1> is the man from <Picture 1>.\n\nsummary:\nhe sits\n---\nsummary:\nhe stands"
+        options = {"parts": 2, "ref_roles": ["face", "face", "layout"], "ref_crops": [[0.1, 0.1, 0.3, 0.5], None, None]}
+        data = {"prompt": two, "mode": "reference", "engine": "singularity", "workflow_variant": "skin_god", "steps": "8",
+                "attention_mode": "int8", "aspect_ratio": "16:9", "megapixels": "1", "duration": "10",
+                "skin_options": json.dumps(options)}
+        def post(upload=None, **extra):
+            return self.client.post("/api/jobs", data={**data, **extra}, files=upload or files,
+                                    headers={"X-CSRF-Token": self.token})
+        with patch("backend.main.singularity_ready", return_value=True), \
+             patch("backend.main.INPUT", uploads), \
+             patch("backend.main.save_image", new=AsyncMock(side_effect=sources + sources + sources)):
+            wrong_count = post(skin_options=json.dumps({**options, "ref_roles": ["face", "layout"], "ref_crops": []}))
+            opening = post(upload={"image": ("face.png", b"image-placeholder", "image/png")}, mode="opening")
+            response = post()
+        self.assertEqual(wrong_count.status_code, 400, wrong_count.text)
+        self.assertIn("one role per reference picture", wrong_count.text)
+        self.assertEqual(opening.status_code, 400, opening.text)
+        self.assertEqual(response.status_code, 200, response.text)
+        connection = sqlite3.connect(self.path)
+        try:
+            prompt, names, stored = connection.execute(
+                "SELECT prompt,reference_images_json,skin_options_json FROM jobs").fetchone()
+        finally:
+            connection.close()
+        names = json.loads(names)
+        self.assertEqual([name.split("_")[1] for name in names], ["face", "face", "layout"])
+        sizes = []
+        for name in names:
+            with Image.open(uploads / name) as picture:
+                sizes.append(picture.size)
+        self.assertEqual(sizes[0], (404, 384))  # the marked area of the 1344x768 picture (0.15 MP, not scaled up)
+        self.assertLessEqual(sizes[1][0] * sizes[1][1], 300_000)
+        self.assertLessEqual(sizes[2][0] * sizes[2][1], 335_000)
+        parts = prompt.split("\n---\n")
+        self.assertTrue(all("<Picture 3> is the setting and blocking reference" in part for part in parts))
+        self.assertIn("<Picture 1>.\n<Picture 3> is the setting", parts[0])  # inside subject_definitions
+        self.assertEqual(json.loads(stored)["ref_roles"], ["face", "face", "layout"])
 
     def test_pika_turbo_is_persisted_and_keeps_its_tested_length(self):
         files = {"image": ("face.png", b"image-placeholder", "image/png")}

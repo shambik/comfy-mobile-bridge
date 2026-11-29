@@ -69,6 +69,9 @@ SKIN_OPTION_DEFAULTS = {
     "model": "pruned", "speed_lora": "tier", "speed_strength": 1.0, "people_strength": 1.0,
     "shift_video": 12.0, "shift_audio": 3.0, "scheduler": "beta", "tail_steps": 0,
     "flow": "t8", "ref_size": "max", "parts": 1, "continuity": "visual", "part_seconds": 5,
+    # Issue #86: per reference picture, its role (full / face / layout) and an optional marked area
+    # [x, y, w, h] (0-1); empty = every picture full, as before.
+    "ref_roles": (), "ref_crops": (),
 }
 # model "base" is H3's own pruned Ref2VA (reference) or FL2VA (other modes); speed_lora "pika" is the
 # matching Pika H3 Flex LoRA; flow "pika" samples with Pika's 6 knots instead of the T8 sampler.
@@ -430,7 +433,35 @@ def normalize_skin_options(raw: str | dict | None) -> dict:
         raise ValueError("Singularity tail_steps must be a whole number")
     if options["flow"] == "pika" and options["tail_steps"]:
         raise ValueError("The Pika flow has no tail-detail steps")
+    options["ref_roles"], options["ref_crops"] = _reference_roles(options["ref_roles"], options["ref_crops"])
     return options
+
+
+def _reference_roles(roles, crops) -> tuple[list[str], list[list[float] | None]]:
+    """Issue #86: validate the per-picture roles and marked areas (see backend/reference_prep.py)."""
+    from .reference_prep import REFERENCE_ROLES
+    if not isinstance(roles, (list, tuple)) or not isinstance(crops, (list, tuple)):
+        raise ValueError("Singularity ref_roles and ref_crops must be lists")
+    roles, crops = list(roles), list(crops)
+    if len(roles) > 9 or any(role not in REFERENCE_ROLES for role in roles):
+        raise ValueError("Singularity ref_roles: up to 9 of " + ", ".join(REFERENCE_ROLES))
+    if roles.count("layout") > 1:
+        raise ValueError("Mark one layout picture at most")
+    if crops and len(crops) != len(roles):
+        raise ValueError("Singularity ref_crops needs one entry per picture")
+    checked: list[list[float] | None] = []
+    for crop in crops:
+        if crop is None:
+            checked.append(None)
+            continue
+        if (not isinstance(crop, (list, tuple)) or len(crop) != 4
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in crop)):
+            raise ValueError("A marked area is [x, y, width, height] between 0 and 1")
+        x, y, w, h = (float(v) for v in crop)
+        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > 1.0001 or y + h > 1.0001:
+            raise ValueError("A marked area is [x, y, width, height] between 0 and 1")
+        checked.append([x, y, min(w, 1 - x), min(h, 1 - y)])
+    return roles, checked
 
 
 def _check_int8_tested(engine: str, mode: str, attention: str) -> None:

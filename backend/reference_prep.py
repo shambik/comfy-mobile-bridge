@@ -1,0 +1,80 @@
+"""Small reference pictures for Singularity (issue #86).
+
+Lab 2026-11-25: small pictures fit more references on 10 GB and make every step faster. The one-job cut-back
+with 4 small pictures (face crops of the sheets at 0.24-0.31 MP, a layout still and a master frame at 768x436,
+ref size match) ran 88-90 s per step in 27 min with no spill; the same pictures at full size spilled. The
+3 x 10 s and 4 x 7 s recipe takes used the same face crops and layout still.
+
+Roles: "full" is sent as uploaded (as before), "face" is the marked face view of a sheet (or a portrait) at
+about 0.3 MP, "layout" is one picture of the place, the seats and the light at about 0.33 MP. A crop applies
+to any role; only face and layout are scaled down, and never up.
+"""
+from __future__ import annotations
+
+import math
+import uuid
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+REFERENCE_ROLES = ("full", "face", "layout")
+ROLE_AREA = {"face": 300_000, "layout": 335_000}  # px: 0.3 MP face crops, 768x436 layout still
+MIN_CROP_PX = 32
+
+
+def crop_box(width: int, height: int, crop: list[float] | None) -> tuple[int, int, int, int]:
+    """Pixel box for a normalized [x, y, w, h] crop (the whole picture without one)."""
+    if not crop:
+        return 0, 0, width, height
+    x, y, w, h = crop
+    left, top = round(x * width), round(y * height)
+    right, bottom = min(width, round((x + w) * width)), min(height, round((y + h) * height))
+    if right - left < MIN_CROP_PX or bottom - top < MIN_CROP_PX:
+        raise ValueError(f"A marked area must be at least {MIN_CROP_PX} pixels on each side")
+    return left, top, right, bottom
+
+
+def scaled_size(width: int, height: int, area: int | None) -> tuple[int, int]:
+    """Scale down to at most `area` pixels, keeping the aspect ratio and even sides; never up."""
+    if not area or width * height <= area:
+        return width, height
+    factor = math.sqrt(area / (width * height))
+    return max(2, int(width * factor) // 2 * 2), max(2, int(height * factor) // 2 * 2)
+
+
+def prepare_reference(source: Path, role: str, crop: list[float] | None, destination: Path) -> tuple[Path, tuple[int, int]]:
+    """Write the picture the model gets for this role; returns its path and size."""
+    if role not in REFERENCE_ROLES:
+        raise ValueError(f"Unknown reference role: {role}")
+    with Image.open(source) as opened:
+        image = ImageOps.exif_transpose(opened)
+        image = image.convert("RGB")
+    image = image.crop(crop_box(image.width, image.height, crop))
+    size = scaled_size(image.width, image.height, ROLE_AREA.get(role))
+    if size != image.size:
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    destination.mkdir(parents=True, exist_ok=True)
+    target = destination / f"ref_{role}_{uuid.uuid4().hex}.png"
+    image.save(target, format="PNG")
+    return target, image.size
+
+
+def layout_sentence(number: int) -> str:
+    return (f"<Picture {number}> is the setting and blocking reference: the place and exactly where everyone is. "
+            f"The setting, the light and everyone's places stay exactly as in <Picture {number}> for the whole video.")
+
+
+def add_layout_sentence(prompt: str, number: int) -> str:
+    """Tell the prompt the layout picture holds the place, unless it already names that picture. With a
+    structured H3 prompt the line closes its subject_definitions block, as in the lab prompts."""
+    if f"<Picture {number}>" in prompt:
+        return prompt
+    sentence = layout_sentence(number)
+    marker = "subject_definitions:"
+    start = prompt.find(marker)
+    if start < 0:
+        return f"{sentence}\n\n{prompt}" if prompt.strip() else sentence
+    end = prompt.find("\n\n", start)
+    if end < 0:
+        return f"{prompt.rstrip()}\n{sentence}"
+    return f"{prompt[:end]}\n{sentence}{prompt[end:]}"
