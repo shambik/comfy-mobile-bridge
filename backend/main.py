@@ -57,6 +57,7 @@ from .library import (assign_asset, create_folder, create_project, delete_folder
                       rename_asset, rename_folder, rename_project, resolve_asset_path,
                       validate_location)
 from .media import extract_last_frame
+from .reference_prep import add_layout_sentence, prepare_reference
 from .post_process import (H3_DETAIL, UPLOAD_MAX_BYTES, UPLOAD_TYPES, VISUAL_ENHANCER_METHODS, aspect_label,
                            h3_detail_input_command, plan_h3_detail, plan_post_process, post_title, prepare_upload,
                            probe_video)
@@ -2836,6 +2837,8 @@ async def create_jobs(
     if generation.engine == "fused_sla" and not fused_workflow_ready(generation.workflow_variant):
         raise HTTPException(409, f"The Fused {generation.workflow_variant} workflow is not fully installed yet")
     skin_options_value = None
+    ref_roles: list[str] = []
+    ref_crops: list = []
     if ltx_recipe not in (None, "", "app", "official"):
         raise HTTPException(400, "ltx_recipe must be app or official")
     if ltx_recipe == "official" and (generation.engine != "ltx" or mode not in ("opening", "frames")):
@@ -2874,6 +2877,13 @@ async def create_jobs(
             raise HTTPException(409, "The full Singularity model is not downloaded yet")
         if not singularity_ready():
             raise HTTPException(409, "The Singularity skin engine is not fully installed yet")
+        ref_roles, ref_crops = skin_options_value["ref_roles"], skin_options_value["ref_crops"]
+        if ref_roles or ref_crops:
+            # Issue #86: face crops and a layout picture, one role per uploaded reference picture.
+            if mode != "reference":
+                raise HTTPException(400, "Picture roles are for reference mode")
+            if len(ref_roles) != len(reference_images):
+                raise HTTPException(400, "Give one role per reference picture")
         long_parts = skin_options_value["parts"]
         if long_parts > 1:
             # Long take (issue #65): Context-Loop renders `long_parts` continuous ~5 s parts.
@@ -2994,6 +3004,10 @@ async def create_jobs(
         prompts = parts
     else:
         prompts = parse_prompts(prompt or "The subject is actively singing or speaking along to the uploaded audio. Synchronize mouth opening, vowels, consonants, jaw and facial movement to each audible vocal phrase. During instrumental-only moments keep the mouth naturally closed. Do not smile continuously, invent words, or add unrelated speech. Keep the face and camera stable.", batch)
+    if "layout" in ref_roles:
+        # Issue #86: every part is told the layout picture holds the place, unless it already names it.
+        layout_number = ref_roles.index("layout") + 1 + (1 if image and mode == "reference" else 0)
+        prompts = [add_layout_sentence(text, layout_number) for text in prompts]
     if generation.engine == "singularity":
         # Store the prompt as the model gets it, with the People LoRA trigger when that LoRA is on.
         people = (skin_options_value["people_strength"] > 0 if generation.workflow_variant == "skin_app"
@@ -3019,10 +3033,22 @@ async def create_jobs(
                 saved_paths.append(input_path)
                 if mode == "reference" and input_name:
                     reference_image_names.append(input_name)
-        for reference_image in reference_images:
+        for index, reference_image in enumerate(reference_images):
             path, name = await save_image(reference_image)
             if path and name:
                 saved_paths.append(path)
+                role = ref_roles[index] if ref_roles else "full"
+                crop = ref_crops[index] if ref_crops else None
+                if role != "full" or crop:
+                    # Issue #86: the model gets only the marked area, scaled down for face and layout.
+                    try:
+                        prepared, _ = await asyncio.to_thread(prepare_reference, Path(path), role, crop, INPUT)
+                    except (ValueError, OSError) as exc:
+                        raise HTTPException(400, f"Reference picture {index + 1}: {exc}") from exc
+                    Path(path).unlink(missing_ok=True)
+                    saved_paths.remove(path)
+                    path, name = str(prepared), prepared.name
+                    saved_paths.append(path)
                 reference_image_names.append(name)
         for reference_video in reference_videos:
             path, name = await save_video(reference_video)

@@ -946,27 +946,54 @@ def apply_memory_nodes(workflow: dict) -> dict:
     return nodes
 
 
-def long_take_batches(workflow: dict, parts: int, prefix: str, size: int = LONG_TAKE_BATCH_PARTS) -> list[dict]:
+LONG_TAKE_RAM_LIMIT_MIB = 55 * 1024  # issue #86: a batch over this much RAM -> the rest runs 2 parts per batch
+LONG_TAKE_SMALL_BATCH_PARTS = 2
+
+
+def long_take_batches(workflow: dict, parts: int, prefix: str, size: int = LONG_TAKE_BATCH_PARTS,
+                      start: int = 1, number: int = 1) -> list[dict]:
     """Split a long take of more than `size` parts into batches on the same Context-Loop run: each batch renders its
     part range (start_clip + scene_range) and resumes the saved parts before it; only the last batch deletes the
-    checkpoints and saves under the job's prefix (earlier batches save under <prefix>_batchN, removed afterwards)."""
-    if parts <= size:
+    checkpoints and saves under the job's prefix (earlier batches save under <prefix>_batchN, removed afterwards).
+    `start` and `number` re-split the rest of a take from part `start` on (issue #86: smaller batches after a
+    batch used too much RAM); batch numbers continue from `number`."""
+    if start == 1 and parts <= size:
         return [workflow]
     batches = []
-    starts = list(range(1, parts + 1, size))
-    for number, first in enumerate(starts, 1):
+    starts = list(range(start, parts + 1, size))
+    for offset, first in enumerate(starts):
         last = min(first + size - 1, parts)
         graph = deepcopy(workflow)
         for node in ("303", "304"):
             graph[node]["inputs"].update(start_clip=first, scene_range=f"{first}:{last}")
-        final = number == len(starts)
+        final = last == parts
         graph["311"]["inputs"]["delete_checkpoints_after_assembly"] = final
         if not final:
             for node in graph.values():
                 if node.get("class_type") == "SaveVideo":
-                    node["inputs"]["filename_prefix"] = f"{prefix}_batch{number}"
+                    node["inputs"]["filename_prefix"] = f"{prefix}_batch{number + offset}"
         batches.append(graph)
     return batches
+
+
+def long_take_rest_after(workflow: dict, batches: list[dict], index: int, ram_mib: float, parts: int,
+                         prefix: str) -> list[dict] | None:
+    """Issue #86: after batch `index` used `ram_mib` of RAM, the batches that should follow it: 2 parts each when it
+    went over LONG_TAKE_RAM_LIMIT_MIB (measured peaks were 47-51 GB of 64 for 3 parts), else None (keep the plan)."""
+    done = long_take_batch_last(batches[index])
+    if not done or done >= parts or ram_mib < LONG_TAKE_RAM_LIMIT_MIB:
+        return None
+    rest = long_take_batches(workflow, parts, prefix, size=LONG_TAKE_SMALL_BATCH_PARTS, start=done + 1, number=index + 2)
+    return rest if len(rest) > len(batches) - index - 1 else None
+
+
+def long_take_batch_last(graph: dict) -> int | None:
+    """The last part a batch graph renders (None for a graph without a part range)."""
+    scene_range = str(((graph.get("303") or {}).get("inputs") or {}).get("scene_range") or "")
+    try:
+        return int(scene_range.split(":")[1]) if ":" in scene_range else None
+    except ValueError:
+        return None
 
 
 _LONG_TAKE_RUN = re.compile(r"[A-Za-z0-9_.-]{1,120}")

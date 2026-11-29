@@ -713,6 +713,33 @@ and only the last one deletes the checkpoints. Lab 2026-11-24/25 (God int8, man 
   per part, VRAM peak 9.6 GB, RAM peak 47 GB, no spill. Frame change at the joins 2.3 / 1.9 / 1.8 against 2.54 at most
   elsewhere in the take; the batch boundary (frame 447) +0.6 % sharpness. Layout held in all 4 parts.
 
+**Picture roles: face crops and the layout picture** (issue #86, Singularity reference mode; "תפקיד לכל תמונה" under
+the reference pictures). Each picture gets a role:
+- **Full**: sent as uploaded (as before; H3 scales the short edge down to 2048 with ref size "max", or to the output
+  size with "match").
+- **Face**: mark the face view on a character sheet with "סמן אזור" (drag a box; head and shoulders, as in the lab), or
+  upload a portrait. The bridge sends only that area, at most 0.3 MP, never scaled up. A whole sheet shrinks every face
+  and loses likeness.
+- **Layout**: one picture of the place, the table and who sits where, sent at about 0.33 MP (768x436 at 16:9). Every
+  part of the prompt gets a line saying the place, the light and everyone's places stay as in that picture, at the end
+  of `subject_definitions` (as in the lab prompts), unless the part already names that picture. The card shows the
+  prompt with the line.
+The form shows each picture's size and the total, and warns above ~1.5 MP of pictures for a long take (lab
+2026-11-25: 4 full-size pictures spilled a 7 s part; 4 small ones, ~1.2 MP, fit and ran 88-90 s/step). The lab recipe
+crops were 440x540 and 520x592 of the 1344x768 sheets and a 768x436 layout still.
+App run 2026-11-29 (test copy, job `0bc2d56f`, queued from the form): the full man and redhead sheets with their face
+views marked (sent as 440x536 and 516x580) and the café still as the layout picture (766x436), 0.87 MP in all; the lab's
+café prompts with every `<Picture 3>` line removed, so the bridge added the layout line to both parts; 2 x 7 s at 1 MP,
+God, int8, Hard picture: 13 s in 15.1 min (~7.5 min per part), VRAM 9.5 GB, RAM 40 GB, no spill. Layout held in both
+parts, both faces matched the sheets, the join changed 1.76 against 2.14 at most elsewhere (sharpness +9.8 %).
+
+**Long-take time estimate and RAM-aware batches** (issue #86). The form shows the estimated time of a long take
+before it is queued, per part from the measured runs (God, int8, small pictures): 5 s 1 MP ~5 min, 5 s 1.5 MP ~10 min,
+7 s 1 MP ~7.5 min, 7 s 1.5 MP ~15 min, 10 s 1 MP ~13 min. Full-size pictures, other tiers or a spill take longer.
+Batches are 3 parts; when a batch goes over ~55 GB of RAM (measured peaks 47-51 GB of 64 for 3 parts), the rest of the
+take runs 2 parts per batch, and the card's run details record it (`long_take.batch_parts`, `batch_ram_gb`). That
+switch is unit-tested only: no measured batch has reached 55 GB yet.
+
 **Realism reference** (keeper `a6331f7f`, 2026-11-20; user 2026-11-24: "This one is very good"). Start realistic
 people from this flow and change one thing at a time:
 

@@ -42,6 +42,7 @@ from .workflows import (long_take_info, long_take_saved_count, long_take_saved_p
                         reference_workflow, singularity_app_workflow, singularity_workflow,
                         spectrum_workflow, standard_workflow, turbo_workflow,
                         LONG_TAKE_NODE_CLASSES, LONG_TAKE_PART_SECONDS, MEMORY_NODE_CLASSES, apply_memory_nodes,
+                        LONG_TAKE_SMALL_BATCH_PARTS, long_take_rest_after,
                         long_take_batches, long_take_parts, long_take_workflow)
 
 
@@ -1368,7 +1369,9 @@ class QueueWorker:
             peak = {}
             samples = []
             polls = 0
+            # The list's tail can be re-split while it is walked (issue #86); the iterator reads it by index.
             for batch_index, batch_graph in enumerate(batch_graphs):
+                batch_ram_mib = 0
                 if batch_index:  # the next batch of the same take: a new prompt
                     prompt_id = None
                     runtime["long_take"]["batch"] = batch_index + 1
@@ -1495,6 +1498,7 @@ class QueueWorker:
                         samples.append({"at_seconds": round(time.monotonic() - started, 1), **sample})
                         if (sample.get("vram_used_mib") or 0) > (peak.get("vram_used_mib") or 0):
                             peak = sample
+                        batch_ram_mib = max(batch_ram_mib, sample.get("ram_used_mib") or 0)
                     polls += 1
                     if polls % DIAGNOSTICS_PERSIST_POLLS == 0:
                         update_job(job["id"], metrics={"diagnostics": diagnostics_payload(),
@@ -1512,6 +1516,14 @@ class QueueWorker:
                 if batch_index < len(batch_graphs) - 1:  # an earlier batch's partial take is not the result
                     for partial in OUTPUT.glob(f"{prefix}_batch{batch_index + 1}_*"):
                         partial.unlink(missing_ok=True)
+                    # Issue #86: a batch over ~55 GB of RAM -> the rest of the take runs 2 parts per batch.
+                    rest = long_take_rest_after(workflow, batch_graphs, batch_index, batch_ram_mib, long_take["parts"],
+                                                prefix) if long_take else None
+                    if rest:
+                        batch_graphs[batch_index + 1:] = rest
+                        runtime["long_take"].update(batches=len(batch_graphs), batch_parts=LONG_TAKE_SMALL_BATCH_PARTS,
+                                                    batch_ram_gb=round(batch_ram_mib / 1024, 1))
+                        update_job(job["id"], runtime=runtime)
 
             elapsed = time.monotonic() - started
             eta = max(0.0, estimated_total - elapsed) if estimated_total else None
