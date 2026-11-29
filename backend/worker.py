@@ -41,7 +41,7 @@ from .workflows import (long_take_info, long_take_saved_count, long_take_saved_p
                         official_fused_workflow, omni_workflow,
                         reference_workflow, singularity_app_workflow, singularity_workflow,
                         spectrum_workflow, standard_workflow, turbo_workflow,
-                        LONG_TAKE_NODE_CLASSES, LONG_TAKE_PART_SECONDS, MEMORY_NODE_CLASSES, apply_memory_nodes,
+                        LONG_TAKE_MODE_NODE_CLASSES, LONG_TAKE_NODE_CLASSES, LONG_TAKE_PART_SECONDS, MEMORY_NODE_CLASSES, apply_memory_nodes,
                         LONG_TAKE_SMALL_BATCH_PARTS, long_take_rest_after,
                         long_take_batches, long_take_parts, long_take_workflow)
 
@@ -912,7 +912,7 @@ class QueueWorker:
                 if json.loads(job.get("reference_videos_json") or "[]"):
                     required |= {"LoadVideo", "GetVideoComponents"}
                 if not pika and int(json.loads(job.get("skin_options_json") or "{}").get("parts") or 1) > 1:
-                    required |= LONG_TAKE_NODE_CLASSES  # Context-Loop pack + VHS path loader (issue #65)
+                    required |= LONG_TAKE_NODE_CLASSES | LONG_TAKE_MODE_NODE_CLASSES  # Context-Loop pack + VHS loader (#65, #88)
                     if int(json.loads(job.get("skin_options_json") or "{}").get("part_seconds") or 5) >= 7:
                         required |= MEMORY_NODE_CLASSES  # issue #84: 7 s and 10 s parts need them
             elif job["mode"] == "lip_sync":
@@ -1096,13 +1096,17 @@ class QueueWorker:
                 )
             else:
                 long_parts = 1 if pika else int((skin_options or {}).get("parts") or 1)
+                # Issue #88: a lip-sync long take is built in text mode (Context-Loop feeds each part its window of
+                # the voice track); a first + last long take starts from end image 1 (each part gets its own below).
+                long_lip_sync = long_parts > 1 and job["mode"] == "lip_sync"
+                end_frames = json.loads(job.get("end_frames_json") or "[]") if long_parts > 1 else []
                 workflow = singularity_workflow(
                     job["prompt"], LONG_TAKE_PART_SECONDS if long_parts > 1 else job["duration"], seed, prefix,
                     "skin_max" if pika else job.get("workflow_variant") or "skin_god",
-                    job["width"], job["height"], reference_images, mode=job["mode"],
-                    first_frame_name=first_frame_name, last_frame_name=last_frame_name,
+                    job["width"], job["height"], reference_images, mode="text" if long_lip_sync else job["mode"],
+                    first_frame_name=first_frame_name, last_frame_name=end_frames[0] if end_frames else last_frame_name,
                     video_names=json.loads(job.get("reference_videos_json") or "[]"),
-                    audio_name=job.get("reference_audio_name"),
+                    audio_name=None if long_lip_sync else job.get("reference_audio_name"),
                     include_audio=not bool(job.get("no_audio")),
                     steps=job["steps"], options=skin_options,
                 )
@@ -1116,7 +1120,9 @@ class QueueWorker:
                         workflow, parts, seed, job["steps"], job["width"], job["height"],
                         run_name=f"bridge_{job['id']}", include_audio=not bool(job.get("no_audio")),
                         continuity=(skin_options or {}).get("continuity") or "visual",
-                        part_seconds=int((skin_options or {}).get("part_seconds") or LONG_TAKE_PART_SECONDS))
+                        part_seconds=int((skin_options or {}).get("part_seconds") or LONG_TAKE_PART_SECONDS),
+                        end_frame_names=end_frames or None,
+                        source_audio_path=(INPUT / job["reference_audio_name"]).as_posix() if long_lip_sync else None)
                     if int((skin_options or {}).get("part_seconds") or LONG_TAKE_PART_SECONDS) >= 7:
                         workflow = apply_memory_nodes(workflow)  # issue #84
         elif job["mode"] == "lip_sync":

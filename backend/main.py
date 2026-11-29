@@ -42,7 +42,7 @@ from .db import (connect, count_jobs, get_job, get_sequence, init_db, jobs_revis
 from .generation import (LONG_TAKE_PART_SECONDS, LONG_TAKE_PROMPT_LIMIT, LTX_DURATION_RANGE, LTX_REFERENCE_MAX_DURATION,
                          OMNI_DURATION_RANGE, PIKA_TURBO4_MAX_DURATION, SKIN_DURATION_RANGE,
                          normalize_generation_settings, normalize_skin_options)
-from .workflows import (LONG_TAKE_SEPARATOR, SKIN_PEOPLE_LORA, long_take_parts, long_take_saved_parts, skin_loras,
+from .workflows import (LONG_TAKE_END_FRAMES_MAX, LONG_TAKE_SEPARATOR, long_take_delivered_frames, SKIN_PEOPLE_LORA, long_take_parts, long_take_saved_parts, skin_loras,
                         skin_prompt)
 from .config import OUTPUT as COMFY_OUTPUT
 from .h3_still import H3StillError, delete_h3_still, get_h3_still, has_active_h3_still, inspect_h3_still, start_h3_still
@@ -2805,6 +2805,7 @@ async def create_jobs(
     audio_original_start: float | None = Form(None),
     no_audio: bool = Form(False),
     no_limits: bool = Form(False),
+    end_frames: list[UploadFile] = File(default=[]),
     first_frame: UploadFile | None = File(None), last_frame: UploadFile | None = File(None),
     project_id: str = Form(""), folder_id: str = Form(""),
 ):
@@ -2837,6 +2838,7 @@ async def create_jobs(
     if generation.engine == "fused_sla" and not fused_workflow_ready(generation.workflow_variant):
         raise HTTPException(409, f"The Fused {generation.workflow_variant} workflow is not fully installed yet")
     skin_options_value = None
+    long_take_audio_seconds: float | None = None
     ref_roles: list[str] = []
     ref_crops: list = []
     if ltx_recipe not in (None, "", "app", "official"):
@@ -2886,9 +2888,23 @@ async def create_jobs(
                 raise HTTPException(400, "Give one role per reference picture")
         long_parts = skin_options_value["parts"]
         if long_parts > 1:
-            # Long take (issue #65): Context-Loop renders `long_parts` continuous ~5 s parts.
-            if mode != "reference":
-                raise HTTPException(400, "The Singularity long take runs in reference mode only")
+            # Long take (issue #65): Context-Loop renders `long_parts` continuous parts; issue #88: in every mode
+            # but closing frame (lab 2026-11-24: text, opening frame, first + last and lip-sync all work).
+            if mode not in ("reference", "text", "opening", "frames", "lip_sync"):
+                raise HTTPException(400, "The Singularity long take runs in text, opening frame, first + last, "
+                                         "reference and lip-sync modes")
+            if mode == "frames":
+                if long_parts > LONG_TAKE_END_FRAMES_MAX:
+                    raise HTTPException(400, f"A first + last long take has at most {LONG_TAKE_END_FRAMES_MAX} parts")
+                if last_frame or len(end_frames) != long_parts:
+                    raise HTTPException(400, "A first + last long take needs one end image per part, in part order")
+            if mode == "lip_sync" and (first_frame or last_frame):
+                raise HTTPException(400, "A lip-sync long take runs without opening or closing frames")
+            if mode == "lip_sync":
+                # Issue #88: Context-Loop locks the voice track to the take's clock: it must cover what the take
+                # delivers (part 1 plus each later part's new frames), which is shorter than parts x length.
+                long_take_audio_seconds = long_take_delivered_frames(
+                    long_parts, skin_options_value["continuity"], skin_options_value["part_seconds"]) / 24
             if generation.workflow_variant == "skin_app":
                 raise HTTPException(400, "The long take uses the T8 tiers (God, Balanced, Max), not App flow")
             if batch:
@@ -2935,10 +2951,17 @@ async def create_jobs(
             if isinstance(audio_duration, bool) or not math.isfinite(audio_duration):
                 raise HTTPException(400, "Audio duration must be a finite number")
             selected_audio_duration = audio_duration
-        if not 0.5 <= selected_audio_duration <= 60:
+        if long_take_audio_seconds is not None:
+            selected_audio_duration = round(long_take_audio_seconds, 3)   # issue #88: the take's delivered length
+        if not 0.5 <= selected_audio_duration <= 90:
+            raise HTTPException(400, "Audio duration must be between 0.5 and 90 seconds")
+        if long_take_audio_seconds is None and selected_audio_duration > 60:
             raise HTTPException(400, "Audio duration must be between 0.5 and 60 seconds")
     elif audio_duration is not None:
         raise HTTPException(400, "Audio duration is available in lip-sync mode only")
+    if end_frames and not (generation.engine == "singularity" and mode == "frames" and skin_options_value
+                           and skin_options_value["parts"] > 1):
+        raise HTTPException(400, "End images per part are for a Singularity first + last long take")
     if mode == "frames" and (image or not first_frame):
         raise HTTPException(400, "I2V mode requires an opening image; the closing image is optional")
     if mode in ("opening", "closing") and not image:
@@ -3026,6 +3049,7 @@ async def create_jobs(
     saved_paths: list[str] = []
     reference_image_names: list[str] = []
     reference_video_names: list[str] = []
+    end_frame_names: list[str] = []
     try:
         if image:
             input_path, input_name = await save_image(image)
@@ -3080,6 +3104,11 @@ async def create_jobs(
             last_frame_path, last_frame_name = await save_image(last_frame)
             if last_frame_path:
                 saved_paths.append(last_frame_path)
+        for end_frame in end_frames:   # issue #88: a first + last long take's end image per part, in order
+            path, name = await save_image(end_frame)
+            if path and name:
+                saved_paths.append(path)
+                end_frame_names.append(name)
     except Exception:
         for path in saved_paths:
             Path(path).unlink(missing_ok=True)
@@ -3136,6 +3165,8 @@ async def create_jobs(
                    last_frame_path, last_frame_name, now, now))
                 if skin_options_value is not None:
                     db.execute("UPDATE jobs SET skin_options_json=? WHERE id=?", (json.dumps(skin_options_value), job_id))
+                if end_frame_names:
+                    db.execute("UPDATE jobs SET end_frames_json=? WHERE id=?", (json.dumps(end_frame_names), job_id))
                 if ltx_recipe == "official":
                     db.execute("UPDATE jobs SET ltx_recipe=? WHERE id=?", ("official", job_id))
             if no_limits:  # issue #82: this job runs without the spill rules' cancels
@@ -4005,6 +4036,12 @@ def _job_input_asset_path(job: dict, asset_key: str) -> Path | None:
                 names = (json.loads(job.get("post_options_json") or "null") or {}).get("photos") or []
             name = names[index]
             path_value = str(INPUT / Path(name).name)
+        except (ValueError, IndexError, TypeError, json.JSONDecodeError):
+            path_value = None
+    elif asset_key.startswith("end_frame_"):   # issue #88
+        try:
+            index = int(asset_key.removeprefix("end_frame_"))
+            path_value = str(INPUT / Path(json.loads(job.get("end_frames_json") or "[]")[index]).name)
         except (ValueError, IndexError, TypeError, json.JSONDecodeError):
             path_value = None
     elif asset_key.startswith("reference_video_"):

@@ -68,6 +68,7 @@ def _create_jobs_table(db):
         source_audio_name TEXT,
         no_audio INTEGER NOT NULL DEFAULT 0,
         no_limits INTEGER NOT NULL DEFAULT 0,
+        end_frames_json TEXT,
         first_frame_path TEXT,
         first_frame_name TEXT,
         last_frame_path TEXT,
@@ -205,7 +206,7 @@ def _rebuild_jobs_table(db):
         "ltx_reference_model", "ltx_sharp_decode", "ltx_calm_sampler", "skin_options_json", "ltx_recipe", "post_options_json", "swap_options_json", "encoder", "steps", "width", "height", "megapixels", "aspect_ratio",
         "seed", "sequence_id", "sequence_index", "sequence_total", "status", "position",
         "input_path", "input_name", "reference_images_json", "reference_videos_json",
-        "reference_audio_path", "reference_audio_name", "source_audio_path", "source_audio_name", "no_audio", "no_limits",
+        "reference_audio_path", "reference_audio_name", "source_audio_path", "source_audio_name", "no_audio", "no_limits", "end_frames_json",
         "first_frame_path", "first_frame_name",
         "last_frame_path", "last_frame_name", "output_path", "prompt_id",
         "progress", "phase", "step", "total_steps", "eta_seconds", "error",
@@ -239,6 +240,7 @@ def _rebuild_jobs_table(db):
         "source_audio_name": "NULL",
         "no_audio": "0",
         "no_limits": "0",
+        "end_frames_json": "NULL",
         "runtime_json": "NULL",
     }
     select_values = []
@@ -323,6 +325,8 @@ def init_db():
                     db.execute("ALTER TABLE jobs ADD COLUMN ltx_recipe TEXT")
                 if "no_limits" not in columns:  # issue #82: the per-job "No limits" switch for the spill rules
                     db.execute("ALTER TABLE jobs ADD COLUMN no_limits INTEGER NOT NULL DEFAULT 0")
+                if "end_frames_json" not in columns:  # issue #88: a first + last long take's end image per part
+                    db.execute("ALTER TABLE jobs ADD COLUMN end_frames_json TEXT")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(status, position)")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_sequence ON jobs(sequence_id, sequence_index)")
         elif not table:
@@ -397,6 +401,12 @@ def row_dict(row):
         add_source("audio", item.get("source_audio_name") or item.get("reference_audio_name"), "audio")
         add_source("first_frame", item.get("first_frame_name"), "opening frame")
         add_source("last_frame", item.get("last_frame_name"), "closing frame")
+        try:
+            end_frames = json.loads(item.get("end_frames_json") or "[]")
+        except json.JSONDecodeError:
+            end_frames = []
+        for index, name in enumerate(end_frames):   # issue #88: one end image per long-take part
+            add_source(f"end_frame_{index}", name, f"end image, part {index + 1}")
     item["source_assets"] = source_assets
     item["no_audio"] = bool(item.get("no_audio"))
     item["no_limits"] = bool(item.get("no_limits"))
@@ -413,7 +423,7 @@ def row_dict(row):
         "input_path", "input_name", "reference_images_json", "reference_videos_json",
         "reference_audio_path", "reference_audio_name", "source_audio_path", "source_audio_name",
         "first_frame_path", "first_frame_name",
-        "last_frame_path", "last_frame_name", "prompt_id",
+        "last_frame_path", "last_frame_name", "prompt_id", "end_frames_json",
     ):
         item.pop(private_key, None)
     if output_path:

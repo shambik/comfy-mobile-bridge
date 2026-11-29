@@ -224,14 +224,14 @@ class JobApiTests(unittest.TestCase):
                 "batch": self.client.post("/api/jobs", data={**data, "duration": "15", "batch": "true"}, files=files, headers={"X-CSRF-Token": self.token}),
                 "part too long": self.client.post("/api/jobs", data={**data, "duration": "15", "prompt": "a\n---\nb\n---\n" + "c" * 4001}, files=files, headers={"X-CSRF-Token": self.token}),
             }
-            opening = self.client.post("/api/jobs", data={**data, "mode": "opening", "duration": "15"},
+            closing = self.client.post("/api/jobs", data={**data, "mode": "closing", "duration": "15", "attention_mode": "standard"},
                                        files={"image": ("face.png", b"image-placeholder", "image/png")}, headers={"X-CSRF-Token": self.token})
             response = self.client.post("/api/jobs", data={**data, "duration": "15"}, files=files, headers={"X-CSRF-Token": self.token})
         for name, refused in refusals.items():
             with self.subTest(name):
                 self.assertEqual(refused.status_code, 400, refused.text)
-        self.assertEqual(opening.status_code, 400, opening.text)
-        self.assertIn("reference mode only", opening.text)
+        self.assertEqual(closing.status_code, 400, closing.text)   # issue #88: every mode but closing frame
+        self.assertIn("text, opening frame, first + last, reference and lip-sync", closing.text)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(len(response.json()["created"]), 1)
         connection = sqlite3.connect(self.path)
@@ -324,6 +324,56 @@ class JobApiTests(unittest.TestCase):
         self.assertTrue(all("<Picture 3> is the setting and blocking reference" in part for part in parts))
         self.assertIn("<Picture 1>.\n<Picture 3> is the setting", parts[0])  # inside subject_definitions
         self.assertEqual(json.loads(stored)["ref_roles"], ["face", "face", "layout"])
+
+    def test_long_takes_in_every_mode(self):
+        # Issue #88: text, opening, first + last (an end image per part) and lip-sync (the delivered voice window).
+        image = ("face.png", b"image-placeholder", "image/png")
+        three = "a\n---\nb\n---\nc"
+        base = {"prompt": three, "engine": "singularity", "workflow_variant": "skin_god", "steps": "8",
+                "attention_mode": "int8", "aspect_ratio": "16:9", "megapixels": "1", "duration": "21",
+                "skin_options": json.dumps({"parts": 3, "part_seconds": 7, "continuity": "hard"})}
+
+        def post(files=None, **extra):
+            return self.client.post("/api/jobs", data={**base, **extra}, files=files or {},
+                                    headers={"X-CSRF-Token": self.token})
+        names = iter([("C:/safe/p%d.png" % i, "p%d.png" % i) for i in range(20)])
+        with patch("backend.main.singularity_ready", return_value=True), \
+             patch("backend.main.save_image", new=AsyncMock(side_effect=lambda *_a, **_k: next(names))), \
+             patch("backend.main.save_audio", new=AsyncMock(return_value=("C:/safe/voice.wav", "voice.wav"))), \
+             patch("backend.main.probe_audio_duration", return_value=30.0), \
+             patch("backend.main.trim_audio", return_value=("C:/safe/voice_window.wav", "voice_window.wav")) as trim:
+            text = post(mode="text", attention_mode="standard")   # int8 is tested on reference, opening, lip-sync
+            opening = post(files={"image": image}, mode="opening")
+            ends = [("end_frames", (f"end{i}.png", b"image-placeholder", "image/png")) for i in range(3)]
+            frames = post(files=[("first_frame", image)] + ends, mode="frames", attention_mode="standard")
+            frames_missing = post(files=[("first_frame", image)] + ends[:2], mode="frames", attention_mode="standard")
+            frames_last = post(files=[("first_frame", image), ("last_frame", image)] + ends, mode="frames",
+                               attention_mode="standard")
+            stray_ends = post(files=ends, mode="text")
+            lip = post(files={"audio": ("voice.wav", b"RIFF", "audio/wav")}, mode="lip_sync")
+            lip_frame = post(files=[("audio", ("voice.wav", b"RIFF", "audio/wav")), ("first_frame", image)], mode="lip_sync")
+            closing = post(files={"image": image}, mode="closing")
+        for name, response in {"text": text, "opening": opening, "frames": frames, "lip": lip}.items():
+            with self.subTest(name):
+                self.assertEqual(response.status_code, 200, response.text)
+        for name, response in {"frames_missing": frames_missing, "frames_last": frames_last, "stray_ends": stray_ends,
+                               "lip_frame": lip_frame, "closing": closing}.items():
+            with self.subTest(name):
+                self.assertEqual(response.status_code, 400, response.text)
+        self.assertAlmostEqual(trim.call_args.args[2], (175 + 2 * 136) / 24, places=2)   # 447 frames = 18.6 s
+        connection = sqlite3.connect(self.path)
+        try:
+            rows = dict(connection.execute("SELECT mode, end_frames_json FROM jobs").fetchall())
+            frames_id = connection.execute("SELECT id FROM jobs WHERE mode='frames'").fetchone()[0]
+            audio = connection.execute("SELECT audio_duration FROM jobs WHERE mode='lip_sync'").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(len(json.loads(rows["frames"])), 3)
+        self.assertIsNone(rows["text"])
+        self.assertAlmostEqual(audio, 447 / 24, places=2)
+        frames_job = db_module.get_job(frames_id)
+        self.assertEqual([a["field"] for a in frames_job["source_assets"] if a["field"].startswith("end_frame_")],
+                         ["end_frame_0", "end_frame_1", "end_frame_2"])
 
     def test_pika_turbo_is_persisted_and_keeps_its_tested_length(self):
         files = {"image": ("face.png", b"image-placeholder", "image/png")}

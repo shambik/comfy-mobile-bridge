@@ -713,6 +713,34 @@ and only the last one deletes the checkpoints. Lab 2026-11-24/25 (God int8, man 
   per part, VRAM peak 9.6 GB, RAM peak 47 GB, no spill. Frame change at the joins 2.3 / 1.9 / 1.8 against 2.54 at most
   elsewhere in the take; the batch boundary (frame 447) +0.6 % sharpness. Layout held in all 4 parts.
 
+**Long takes in every mode** (issue #88). The Singularity long take runs in text, opening frame, first + last (I2V),
+reference and lip-sync modes, with the same parts, part lengths, continuity and batches; closing frame and App flow are
+not offered. Wired as the lab's per-mode test (2026-11-24, "Context-Loop per mode test", God int8 1 MP, 2 x 5 s, Visual
+and Hard picture on one seed; joins invisible in all four, Hard picture steadier at the join in all):
+- **Text / frame modes:** H3's Image to Video node takes the reference node's place in the loop.
+- **Opening frame:** the image opens part 1 only (Chain First Scene Image); later parts continue from the carried frames.
+- **First + last:** the opening image starts part 1 and every part ends on its own end image (Frame Index Switch, up to
+  8, so at most 8 parts). Pick the end images together in the form; they are ordered by file name (part 1 = first).
+- **Lip-sync:** built in text mode; Context-Loop feeds each part its window of the voice track (Source Timeline, "Lip-sync
+  to source audio") and the final MP4 keeps that track (lab: correlation 0.999). Context-Loop locks the track to the
+  take's clock, so the voice window is the length the take delivers (part 1 plus each later part's new frames), e.g.
+  4 x 5 s = 481 frames = 20.0 s, 4 x 7 s Hard picture = 583 frames = 24.3 s; the form trims to it and shows it. No
+  opening or closing frame (not tested).
+int8 attention stays limited to reference, opening frame and lip-sync for Singularity (the older per-mode rule); text and
+first + last long takes use standard or Sage.
+App runs 2026-11-29 (test copy, queued from the form, God, 1 MP 16:9, Hard picture; inputs taken from the lab's 9 x 7 s
+café take `0316cb18`):
+- First + last 3 x 7 s (job `0d8d4783`, standard attention): opening frame 0 and the take's part ends (frames 174, 310,
+  446) as end images, the lab prompts without picture references: 18.6 s (447 frames) in 42.4 min, VRAM 9.6 GB, RAM
+  37 GB, no spill. Every part landed on its end image (mean pixel difference 5.3-5.6 against 10-15 for unrelated frames,
+  opening 3.9); joins +1.0 % and -0.3 % sharpness, frame change 2.21 / 1.79 against 2.58 at most elsewhere. Standard
+  attention ran 101.7 s/step (healthy, 276 W) against ~47 s with int8, so the form's estimate scales by attention
+  (int8 x1, Sage x1.16, standard x1.8).
+- Lip-sync 4 x 5 s (job `bf94f9a6`, int8, 2 batches): the first 20.04 s of the café take's dialogue as the voice track,
+  four café prompts saying who speaks: 20.04 s (481 frames) in 22.2 min, VRAM 9.5 GB, RAM 52 GB, no spill. The final
+  soundtrack is the voice track (correlation 0.999); joins +0.8 / +5.1 / +5.2 % sharpness; the batch boundary
+  (frame 362) is the take's largest frame change (2.0 against 1.72), which is his arm lowering the cup there, not a jump.
+
 **Picture roles: face crops and the layout picture** (issue #86, Singularity reference mode; "תפקיד לכל תמונה" under
 the reference pictures). Each picture gets a role:
 - **Full**: sent as uploaded (as before; H3 scales the short edge down to 2048 with ref size "max", or to the output
