@@ -309,10 +309,59 @@ class LongTakeTests(unittest.TestCase):
         self.assertEqual({b["301"]["inputs"]["run_name"] for b in batches}, {"bridge_x"})  # one run folder
         self.assertEqual(graph["303"]["inputs"]["start_clip"], 1)  # the job's own graph is unchanged
 
-    def test_only_the_reference_graph_can_be_wrapped(self):
-        opening = singularity_workflow("x", 5, 1, "p", "skin_god", 928, 1632, [], mode="opening", steps=8, first_frame_name="a.png")
-        with self.assertRaises(ValueError):
-            long_take_workflow(opening, ["a", "b"], 1, 8, 928, 1632, "run")
+    def test_every_mode_is_wired_as_the_lab_test(self):
+        # Issue #88, the lab's per-mode wiring (2026-11-24): 104 renamed to 136, the opening image to part 1 only,
+        # an end image per part, and lip-sync through the source timeline.
+        def dangling(graph):
+            return [(key, name) for key, node in graph.items() for name, value in node["inputs"].items()
+                    if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and value[0] not in graph]
+
+        text = long_take_workflow(singularity_workflow("x", 5, 1, "p", "skin_god", 1344, 768, [], mode="text", steps=8),
+                                  ["a", "b"], 1, 8, 1344, 768, "run")
+        self.assertEqual(text["136"]["class_type"], "MiniMaxH3ImageToVideo")
+        self.assertNotIn("104", text)
+        self.assertEqual(text["306"]["inputs"]["conditioning"], ["136", 0])
+        self.assertNotIn("320", text)
+        self.assertEqual(dangling(text), [])
+
+        opening = long_take_workflow(singularity_workflow("x", 5, 1, "p", "skin_god", 1344, 768, [], mode="opening",
+                                                          steps=8, first_frame_name="a.png"),
+                                     ["a", "b"], 1, 8, 1344, 768, "run")
+        self.assertEqual(opening["320"], {"class_type": "MiniMaxH3ChainFirstSceneImage",
+                                          "inputs": {"state": ["305", 0], "image": ["200", 0]}})
+        self.assertEqual(opening["136"]["inputs"]["first_frame"], ["320", 0])
+        self.assertNotIn("last_frame", opening["136"]["inputs"])
+
+        frames_base = singularity_workflow("x", 7, 1, "p", "skin_god", 1344, 768, [], mode="frames", steps=8,
+                                           first_frame_name="a.png", last_frame_name="e1.png")
+        frames = long_take_workflow(frames_base, ["a", "b", "c"], 1, 8, 1344, 768, "run", part_seconds=7,
+                                    end_frame_names=["e1.png", "e2.png", "e3.png"])
+        self.assertEqual(frames["321"]["inputs"], {"clip_index": ["305", 1], "frame_1": ["330", 0],
+                                                   "frame_2": ["331", 0], "frame_3": ["332", 0]})
+        self.assertEqual([frames[f"33{i}"]["inputs"]["image"] for i in range(3)], ["e1.png", "e2.png", "e3.png"])
+        self.assertEqual(frames["320"]["inputs"]["last_frame"], ["321", 0])
+        self.assertEqual(frames["136"]["inputs"]["last_frame"], ["320", 3])
+        self.assertNotIn("201", frames)
+        self.assertEqual(dangling(frames), [])
+        for bad in (["e1.png"], [f"e{i}.png" for i in range(9)]):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                long_take_workflow(frames_base, ["a"] * (2 if len(bad) == 1 else 9), 1, 8, 1344, 768, "run", end_frame_names=bad)
+
+        lip = long_take_workflow(singularity_workflow("x", 5, 1, "p", "skin_god", 1344, 768, [], mode="text", steps=8),
+                                 ["a", "b"], 1, 8, 1344, 768, "run", source_audio_path="D:/in/voice.wav")
+        self.assertEqual(lip["300"]["inputs"]["audio_profile"], "Lip-sync to source audio")
+        self.assertEqual(lip["314"]["inputs"]["audio_path"], "D:/in/voice.wav")
+        self.assertEqual([lip[n]["inputs"]["source_timeline"] for n in ("303", "304", "311")], [["314", 0]] * 3)
+        self.assertEqual(lip["306"]["inputs"]["audio_vae"], ["24", 0])
+        self.assertEqual(dangling(lip), [])
+
+    def test_lip_sync_window_is_the_delivered_length(self):
+        from backend.workflows import long_take_delivered_frames
+        self.assertEqual(long_take_delivered_frames(2, "visual", 5), 243)   # the lab's 10.1 s source
+        self.assertEqual(long_take_delivered_frames(2, "hard", 5), 243)
+        self.assertEqual(long_take_delivered_frames(4, "hard", 7), 583)     # the 4 x 7 s app test
+        self.assertEqual(long_take_delivered_frames(4, "visual", 7), 634)
+        self.assertEqual(long_take_delivered_frames(3, "hard", 10), 243 + 2 * 221)
 
 
 class OfficialLtxTemplateTests(unittest.TestCase):

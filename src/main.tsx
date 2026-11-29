@@ -366,6 +366,20 @@ function ReferenceRolesPanel({ files, roles, crops, onRoles, onCrops, outputArea
   </div>
 }
 
+// Issue #88: a first + last long take's end images, one per part in part order (picked together, sorted by file name).
+function EndFramesDropzone({ files, onChange, parts }: { files: File[]; onChange: (files: File[]) => void; parts: number }) {
+  const urls = useMemo(() => files.map(file => URL.createObjectURL(file)), [files])
+  useEffect(() => () => urls.forEach(url => URL.revokeObjectURL(url)), [urls])
+  return <div className="end-frames">
+    <label className={`dropzone multi-dropzone ${files.length ? 'has-image' : ''}`}>
+      <input type="file" multiple accept="image/jpeg,image/png,image/webp" onChange={event => onChange(Array.from(event.target.files || []).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })).slice(0, LONG_TAKE_END_FRAMES_MAX))} />
+      <ImageIcon size={24} /><strong>{files.length ? `${files.length} / ${parts} תמונות סיום` : `הוסף תמונת סיום לכל חלק · ${parts} חובה`}</strong><span>חלק 1 מסתיים בתמונה 1, חלק 2 בתמונה 2… · לפי שם הקובץ</span>
+      {files.length > 0 && <button type="button" aria-label="הסרת תמונות" onClick={event => { event.preventDefault(); event.stopPropagation(); onChange([]) }}><X size={17} /></button>}
+    </label>
+    {files.length > 0 && <div className="end-frame-strip">{files.map((file, index) => <figure key={`${file.name}-${index}`}><img src={urls[index]} alt="" /><figcaption dir="ltr">{`Part ${index + 1}`}</figcaption></figure>)}</div>}
+  </div>
+}
+
 function VideoDropzone({ files, onChange }: { files: File[]; onChange: (files: File[]) => void }) {
   return <label className={`dropzone multi-dropzone ${files.length ? 'has-image' : ''}`}>
     <input type="file" multiple accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/mpeg" onChange={event => onChange(Array.from(event.target.files || []))} />
@@ -772,6 +786,7 @@ function App() {
   const discardRecordingRef = useRef(false)
   const [openingFrame, setOpeningFrame] = useState<File | null>(null)
   const [closingFrame, setClosingFrame] = useState<File | null>(null)
+  const [endFrames, setEndFrames] = useState<File[]>([])   // issue #88: a first + last long take's end image per part
   const [openingPreview, setOpeningPreview] = useState('')
   const [closingPreview, setClosingPreview] = useState('')
   const [sending, setSending] = useState(false)
@@ -1147,20 +1162,26 @@ function App() {
     }
   }, [lipSyncAudio])
 
+  // Issue #88: Context-Loop locks a lip-sync long take's voice track to the take's clock, so its window is what the take
+  // delivers (part 1 + each later part's new frames), shorter than parts x length. (Singularity has no engine fallback.)
+  const lipSyncLongTakeParts = mode === 'lip_sync' && preferences.engine === 'singularity' && preferences.skinTier !== 'skin_app' ? (preferences.skinOptions.parts ?? 1) : 1
+  const lipSyncWindow = lipSyncLongTakeParts > 1
+    ? longTakeDeliveredSeconds(lipSyncLongTakeParts, preferences.skinOptions.continuity ?? 'visual', preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS)
+    : duration
   const maxAudioStart = lipSyncAudioDuration
-    ? lipSyncAudioDuration > duration + 0.08
-      ? Math.max(0, lipSyncAudioDuration - duration)
+    ? lipSyncAudioDuration > lipSyncWindow + 0.08
+      ? Math.max(0, lipSyncAudioDuration - lipSyncWindow)
       : Math.max(0, lipSyncAudioDuration - 0.1)
     : 0
 
   useEffect(() => {
     if (mode !== 'lip_sync' || !lipSyncAudioDuration) return
     setAudioTrimStart(current => Math.min(Math.max(0, current), maxAudioStart))
-  }, [mode, lipSyncAudioDuration, duration, maxAudioStart])
+  }, [mode, lipSyncAudioDuration, lipSyncWindow, maxAudioStart])
 
-  const audioPreviewIsTrimmed = mode === 'lip_sync' && !!lipSyncAudioDuration && (lipSyncAudioDuration > duration + 0.08 || audioTrimStart > 0.01)
+  const audioPreviewIsTrimmed = mode === 'lip_sync' && !!lipSyncAudioDuration && (lipSyncAudioDuration > lipSyncWindow + 0.08 || audioTrimStart > 0.01)
   const audioPreviewEnd = audioPreviewIsTrimmed && lipSyncAudioDuration
-    ? Math.min(lipSyncAudioDuration, audioTrimStart + duration)
+    ? Math.min(lipSyncAudioDuration, audioTrimStart + lipSyncWindow)
     : null
   const syncLipSyncAudioPreview = () => {
     const audio = lipSyncAudioElementRef.current
@@ -1223,7 +1244,8 @@ function App() {
   const effectiveSkinTier: SkinTier = mode === 'reference' && preferences.skinTier === 'skin_app' ? 'skin_god' : preferences.skinTier
   // Pika sampler (lcm on Pika's 6 fixed sigmas): steps, scheduler, shift and tail steps do not apply.
   const skinPikaFlow = effectiveEngine === 'singularity' && effectiveSkinTier !== 'skin_app' && preferences.skinOptions.flow === 'pika'
-  const longTakeAllowed = effectiveEngine === 'singularity' && mode === 'reference' && effectiveSkinTier !== 'skin_app'
+  // Issue #88: every mode but closing frame (lab 2026-11-24: text, opening frame, first + last and lip-sync all work)
+  const longTakeAllowed = effectiveEngine === 'singularity' && LONG_TAKE_MODES.includes(mode) && effectiveSkinTier !== 'skin_app'
   const longTakeParts: LongTakeParts = longTakeAllowed ? (preferences.skinOptions.parts ?? 1) : 1
   const longTakePartSeconds: LongTakePartSeconds = preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS
   const referenceRolesUsed = mode === 'reference' && effectiveEngine === 'singularity' && referenceImages.length > 0 && (referenceRoles.some(role => role !== 'full') || referenceCrops.some(Boolean))
@@ -1789,6 +1811,9 @@ function App() {
     if (effectiveEngine === 'singularity' && longTakeParts > 1) {
       if (duration !== longTakeParts * longTakePartSeconds) return setMainError('generation', `טייק ארוך של ${longTakeParts} חלקים של ${longTakePartSeconds} שנ׳ הוא ${longTakeParts * longTakePartSeconds} שניות`)
       if (longTakePartSeconds === 10 && preferences.skinMegapixels > 1) return setMainError('generation', 'חלקים של 10 שנ׳ רק ב־1 MP; ב־1.5 MP בחרו חלקים של 7 שנ׳')
+      if (mode === 'frames' && longTakeParts > LONG_TAKE_END_FRAMES_MAX) return setMainError('generation', `טייק ארוך בפריים פותח + סוגר: עד ${LONG_TAKE_END_FRAMES_MAX} חלקים`)
+      if (mode === 'frames' && endFrames.length !== longTakeParts) return setMainError('generation', `טייק ארוך בפריים פותח + סוגר: צריך תמונת סיום לכל חלק (${longTakeParts}), לפי הסדר (נבחרו ${endFrames.length})`)
+      if (mode === 'lip_sync' && lipSyncAudioDuration && lipSyncAudioDuration - audioTrimStart < lipSyncWindow - 0.1) return setMainError('generation', `טייק ארוך בדיבוב צריך ${lipSyncWindow.toFixed(1)} שנ׳ של אודיו מנקודת ההתחלה`)
       const found = longTakePromptParts(prompt).length
       if (found !== longTakeParts) return setMainError('generation', `טייק ארוך: כתבו ${longTakeParts} חלקים, מופרדים בשורה שיש בה רק --- (נמצאו ${found})`)
       if (batch) return setMainError('generation', 'טייק ארוך הוא עבודה אחת: בטלו את מצב הבאץ׳')
@@ -1819,11 +1844,12 @@ function App() {
       if (ltxVideoOptions) { form.set('ltx_sharp_decode', String(preferences.ltxSharpDecode)); form.set('ltx_calm_sampler', String(preferences.ltxCalmSampler)) }
       if (mode === 'frames') {
         form.set('first_frame', openingFrame!)
-        if (closingFrame) form.set('last_frame', closingFrame)
+        if (effectiveEngine === 'singularity' && longTakeParts > 1) endFrames.forEach(file => form.append('end_frames', file))
+        else if (closingFrame) form.set('last_frame', closingFrame)
       } else if (mode === 'lip_sync') {
-        if (openingFrame) form.set('first_frame', openingFrame)
-        if (closingFrame && effectiveEngine !== 'ltx') form.set('last_frame', closingFrame)
-        const preparedAudio = await prepareLipSyncAudio(lipSyncAudio!, audioTrimStart, duration)
+        if (openingFrame && !(effectiveEngine === 'singularity' && longTakeParts > 1)) form.set('first_frame', openingFrame)
+        if (closingFrame && effectiveEngine !== 'ltx' && !(effectiveEngine === 'singularity' && longTakeParts > 1)) form.set('last_frame', closingFrame)
+        const preparedAudio = await prepareLipSyncAudio(lipSyncAudio!, audioTrimStart, lipSyncWindow)
         form.set('audio', preparedAudio.file)
         form.set('audio_start', String(preparedAudio.pretrimmed ? 0 : audioTrimStart))
         if (preparedAudio.pretrimmed) {
@@ -1836,7 +1862,7 @@ function App() {
         if (referenceAudio) form.set('reference_audio', referenceAudio)
       }
       await mutate('/api/jobs', 'POST', form, sessionToken)
-      setPrompt(''); setReferenceImages([]); setReferenceVideos([]); setReferenceAudio(null); setLipSyncAudio(null); setOpeningFrame(null); setClosingFrame(null); setBatch(false); setConnected(false); setAudioTrimStart(0)
+      setPrompt(''); setReferenceImages([]); setReferenceVideos([]); setReferenceAudio(null); setLipSyncAudio(null); setOpeningFrame(null); setClosingFrame(null); setEndFrames([]); setBatch(false); setConnected(false); setAudioTrimStart(0)
       feedback.notify('success', 'Generation added to the queue')
     } catch (e) { setMainError('generation', e instanceof Error ? e.message : 'השליחה נכשלה'); feedback.notify('error', e instanceof Error ? e.message : 'השליחה נכשלה') }
     finally { setSending(false) }
@@ -2071,11 +2097,13 @@ function App() {
 
       {mode === 'frames' && <div className="frame-grid">
         <ImageDropzone label="הוסף פריים פותח · חובה" hint="התמונה הראשונה · JPG, PNG או WebP עד 20MB" preview={openingPreview} onChange={setOpeningFrame} />
-        <ImageDropzone label="הוסף פריים סוגר · אופציונלי" hint="אם מצורף, H3 יכוון את הסרטון גם לתמונה הזו" preview={closingPreview} onChange={setClosingFrame} />
+        {longTakeParts > 1
+          ? <EndFramesDropzone files={endFrames} onChange={setEndFrames} parts={longTakeParts} />
+          : <ImageDropzone label="הוסף פריים סוגר · אופציונלי" hint="אם מצורף, H3 יכוון את הסרטון גם לתמונה הזו" preview={closingPreview} onChange={setClosingFrame} />}
       </div>}
       {mode === 'lip_sync' && <div className="lip-sync-inputs">
-        <ImageDropzone label={effectiveEngine === 'ltx' ? 'פריים פותח · חובה ב־LTX' : 'פריים פותח · אופציונלי'} hint={effectiveEngine === 'ltx' ? 'עדיף close-up שבו הפנים ממלאות את רוב התמונה · עד 20MB' : 'JPG, PNG או WebP עד 20MB'} preview={openingPreview} onChange={setOpeningFrame} />
-        {effectiveEngine !== 'ltx' && <ImageDropzone label="פריים סוגר · אופציונלי" hint="H3 יכוון את הסרטון גם לפריים הזה" preview={closingPreview} onChange={setClosingFrame} />}
+        {!(effectiveEngine === 'singularity' && longTakeParts > 1) && <ImageDropzone label={effectiveEngine === 'ltx' ? 'פריים פותח · חובה ב־LTX' : 'פריים פותח · אופציונלי'} hint={effectiveEngine === 'ltx' ? 'עדיף close-up שבו הפנים ממלאות את רוב התמונה · עד 20MB' : 'JPG, PNG או WebP עד 20MB'} preview={openingPreview} onChange={setOpeningFrame} />}
+        {!(effectiveEngine === 'singularity' && longTakeParts > 1) && effectiveEngine !== 'ltx' && <ImageDropzone label="פריים סוגר · אופציונלי" hint="H3 יכוון את הסרטון גם לפריים הזה" preview={closingPreview} onChange={setClosingFrame} />}
         <div className="lip-sync-audio-box">
           <AudioDropzone file={lipSyncAudio} onChange={setLipSyncAudio} disabled={isRecording} label="הוסף אודיו לדיבוב · חובה" hint="WAV, MP3, M4A, AAC, FLAC, OGG או WebM · עד 50MB" />
           <div className="recording-controls">
@@ -2088,7 +2116,7 @@ function App() {
           </div>
           {lipSyncAudioPreview && <audio ref={lipSyncAudioElementRef} className="lip-sync-audio-player" controls preload="metadata" src={lipSyncAudioPreview} onLoadedMetadata={syncLipSyncAudioPreview} onPlay={syncLipSyncAudioPreview} onSeeking={syncLipSyncAudioPreview} onTimeUpdate={stopAtLipSyncAudioPreviewEnd} />}
           {lipSyncAudio && lipSyncAudioDuration && <div className="audio-trim-box">
-            <div className="audio-trim-heading"><span>חיתוך אודיו</span><small>מתחיל ב־{audioTrimStart.toFixed(1)} שנ׳ · אורך הווידאו {duration.toFixed(1)} שנ׳ מתוך {lipSyncAudioDuration.toFixed(1)} שנ׳</small></div>
+            <div className="audio-trim-heading"><span>חיתוך אודיו</span><small>מתחיל ב־{audioTrimStart.toFixed(1)} שנ׳ · אורך הווידאו {lipSyncWindow.toFixed(1)} שנ׳ מתוך {lipSyncAudioDuration.toFixed(1)} שנ׳</small></div>
             <input className="audio-trim-range" dir="ltr" type="range" min="0" max={maxAudioStart} step="0.1" value={audioTrimStart} onChange={event => setAudioTrimStart(Number(event.target.value))} aria-label="נקודת התחלה באודיו" disabled={maxAudioStart <= 0} />
             <div className="audio-trim-times" dir="ltr"><span>{formatClipTime(audioTrimStart)}</span><span>{formatClipTime(audioTrimStart + duration)}</span></div>
             <small className="audio-trim-note">נקודת ההתחלה נשמרת. האודיו ייחתך לאורך המבוקש או יושלם בשקט אם הוא קצר יותר.</small>
@@ -2181,19 +2209,19 @@ function App() {
               {longTakeAllowed && <>
                 <div className="setting-title turbo-profile-title"><span>טייק ארוך</span><small>Context-Loop · חלקים רציפים</small></div>
                 <div className="turbo-profile-toggle long-take-parts">
-                  {([1, 2, 3, 4, 5, 6, 7, 8, 9] as LongTakeParts[]).map(parts => <button key={parts} type="button" className={longTakeParts === parts ? 'active' : ''} aria-pressed={longTakeParts === parts} onClick={() => { setSkinOption('parts', parts); setDuration(parts > 1 ? parts * longTakePartSeconds : Math.min(duration, SKIN_DURATION[1])) }}><strong dir="ltr">{parts === 1 ? 'Off' : `${parts} parts`}</strong><small dir="ltr">{parts === 1 ? '2–7 s' : `${parts * longTakePartSeconds} s`}</small></button>)}
+                  {([1, 2, 3, 4, 5, 6, 7, 8, 9] as LongTakeParts[]).map(parts => <button key={parts} type="button" disabled={mode === 'frames' && parts > LONG_TAKE_END_FRAMES_MAX} className={longTakeParts === parts ? 'active' : ''} aria-pressed={longTakeParts === parts} onClick={() => { setSkinOption('parts', parts); setDuration(parts > 1 ? parts * longTakePartSeconds : Math.min(duration, SKIN_DURATION[1])) }}><strong dir="ltr">{parts === 1 ? 'Off' : `${parts} parts`}</strong><small dir="ltr">{parts === 1 ? '2–7 s' : `${parts * longTakePartSeconds} s`}</small></button>)}
                 </div>
                 {longTakeParts > 1 && <>
                   <div className="setting-title turbo-profile-title"><span>אורך כל חלק</span><small>7 ו־10 שנ׳ עם Memory nodes אוטומטית</small></div>
                   <div className="turbo-profile-toggle long-take-seconds">
                     {([5, 7, 10] as LongTakePartSeconds[]).map(value => <button key={value} type="button" disabled={value === 10 && preferences.skinMegapixels > 1} className={longTakePartSeconds === value ? 'active' : ''} aria-pressed={longTakePartSeconds === value} onClick={() => { setSkinOption('part_seconds', value); setDuration(longTakeParts * value) }}><strong dir="ltr">{value} s</strong><small>{value === 5 ? 'ברירת מחדל · נבדק' : value === 7 ? 'נבדק ב־1.5 MP · 9 חלקים' : 'רק 1 MP · נבדק עד 60 שנ׳'}</small></button>)}
                   </div>
-                  {longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels) !== null && <p className="setting-note long-take-estimate">זמן משוער: <b dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels) as number)}</b> · {longTakeParts} חלקים × <span dir="ltr">≈{LONG_TAKE_PART_MINUTES[longTakePartSeconds][preferences.skinMegapixels > 1 ? '1.5' : '1']} min</span> לחלק, לפי הריצות שנמדדו (God · int8, תמונות קטנות). תמונות מלאות, רמות אחרות או זליגה — יותר.</p>}
+                  {longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) !== null && <p className="setting-note long-take-estimate">זמן משוער: <b dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) as number)}</b> · {longTakeParts} חלקים × <span dir="ltr">≈{Math.round((LONG_TAKE_PART_MINUTES[longTakePartSeconds][preferences.skinMegapixels > 1 ? '1.5' : '1'] ?? 0) * (LONG_TAKE_ATTENTION_FACTOR[effectiveAttention] ?? 1) * 10) / 10} min</span> לחלק, לפי הריצות שנמדדו (God, תמונות קטנות; int8 הכי מהיר, Sage ≈×1.16, רגיל ≈×1.8). תמונות מלאות, רמות אחרות או זליגה — יותר.</p>}
                   <div className="setting-title turbo-profile-title"><span>המשכיות בין החלקים</span><small>איך כל חלק ממשיך את הקודם</small></div>
                   <div className="turbo-profile-toggle">
                     {(['visual', 'hard'] as LongTakeContinuity[]).map(value => <button key={value} type="button" className={(preferences.skinOptions.continuity ?? 'visual') === value ? 'active' : ''} aria-pressed={(preferences.skinOptions.continuity ?? 'visual') === value} onClick={() => setSkinOption('continuity', value)}><strong dir="ltr">{value === 'visual' ? 'Visual continuity' : 'Hard picture'}</strong><small>{value === 'visual' ? 'ברירת מחדל · 22 פריימים מנחים · תנועה חופשית' : '39 פריימים נעולים · מעבר יציב יותר בסצנות כבדות · פחות תנועה'}</small></button>)}
                   </div>
-                  <p className="setting-note">כתבו {longTakeParts} פרומפטים מלאים בתיבה אחת, אחד לכל חלק, מופרדים בשורה שיש בה רק <span dir="ltr">---</span>. כל חלק ממשיך מסוף הקודם: {(preferences.skinOptions.continuity ?? 'visual') === 'hard' ? '39 הפריימים האחרונים של תמונה וסאונד נעולים בדיוק (Hard picture), כדי שהמעבר לא יקפוץ בחדות או בבהירות; התנועה אחרי המעבר מעט מאופקת יותר.' : '22 הפריימים האחרונים של תמונה וסאונד מנחים אותו (Visual continuity), והתנועה חופשית. אם המעבר קופץ בסצנה כבדה, נסו Hard picture.'} {longTakeParts > 3 ? ` יותר מ־3 חלקים רצים בבאצ׳ים של 3 באותה עבודה: כל באץ׳ ממשיך מהחלקים השמורים, והטייק המלא נשמר בסוף.` : ''} נבדק במעבדה עם God · int8: חלקים של 5 שנ׳, 7 שנ׳ ב־1.5 MP ו־10 שנ׳ ב־1 MP; שאר הרמות לא נבדקו.</p>
+                  <p className="setting-note">כתבו {longTakeParts} פרומפטים מלאים בתיבה אחת, אחד לכל חלק, מופרדים בשורה שיש בה רק <span dir="ltr">---</span>. כל חלק ממשיך מסוף הקודם: {(preferences.skinOptions.continuity ?? 'visual') === 'hard' ? '39 הפריימים האחרונים של תמונה וסאונד נעולים בדיוק (Hard picture), כדי שהמעבר לא יקפוץ בחדות או בבהירות; התנועה אחרי המעבר מעט מאופקת יותר.' : '22 הפריימים האחרונים של תמונה וסאונד מנחים אותו (Visual continuity), והתנועה חופשית. אם המעבר קופץ בסצנה כבדה, נסו Hard picture.'} {longTakeParts > 3 ? ` יותר מ־3 חלקים רצים בבאצ׳ים של 3 באותה עבודה: כל באץ׳ ממשיך מהחלקים השמורים, והטייק המלא נשמר בסוף.` : ''} {mode === 'reference' ? 'נבדק במעבדה עם God · int8: חלקים של 5 שנ׳, 7 שנ׳ ב־1.5 MP ו־10 שנ׳ ב־1 MP; שאר הרמות לא נבדקו.' : mode === 'frames' ? 'פריים פותח לחלק 1 ותמונת סיום לכל חלק (עד 8 חלקים). נבדק ב־1 MP עם God: 2 × 5 שנ׳ (מעבדה) ו־3 × 7 שנ׳ (כל חלק נחת על תמונת הסיום שלו).' : mode === 'lip_sync' ? `כל חלק מקבל את החלון שלו מהאודיו, והסרטון הסופי שומר את האודיו שלכם. האודיו צריך ${lipSyncWindow.toFixed(1)} שנ׳ (אורך הטייק בפועל, קצר מ־חלקים × אורך כי חלקים חופפים). בלי פריים פותח/סוגר. נבדק: 2 × 5 ו־4 × 5 שנ׳ ב־1 MP, God · int8.` : mode === 'opening' ? 'התמונה פותחת רק את חלק 1; שאר החלקים ממשיכים ממנו. נבדק: 2 × 5 שנ׳ ב־1 MP (מעבדה); אותו חיבור רץ ב־3 × 7 שנ׳ של פותח + סוגר.' : 'נבדק: 2 × 5 שנ׳ ב־1 MP, God · int8 (מעבדה).'}</p>
                 </>}
               </>}
               <details className="skin-advanced">
@@ -2424,7 +2452,7 @@ function App() {
           <span>{encoderLabel(effectiveEncoder)}</span>
           <span>{generationSteps} סטפים</span>
           <span>{calculatedResolution.id}</span><span>{effectiveEngine === 'singularity' && longTakeParts > 1 ? `${longTakeParts} × ${LONG_TAKE_PART_FRAMES[longTakePartSeconds]} frames` : `${h3Frames} frames`}</span>
-          {effectiveEngine === 'singularity' && longTakeParts > 1 && longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels) !== null && <span dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels) as number)}</span>}
+          {effectiveEngine === 'singularity' && longTakeParts > 1 && longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) !== null && <span dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) as number)}</span>}
           <span>{duration} שנ׳</span>
           {batch && <span>{paragraphCount} משימות</span>}
         </div>
@@ -2775,6 +2803,18 @@ const SKIN_SIZES: Record<SkinMegapixels, Record<'9:16' | '16:9', [number, number
 }
 const SKIN_DURATION: [number, number] = [2, 7]
 const LONG_TAKE_PART_SECONDS: LongTakePartSeconds = 5
+// Issue #88: the modes a long take runs in, and Context-Loop's Frame Index Switch limit (8 end images).
+const LONG_TAKE_MODES: Mode[] = ['reference', 'text', 'opening', 'frames', 'lip_sync']
+const LONG_TAKE_END_FRAMES_MAX = 8
+// Mirrors backend long_take_frames / long_take_delivered_frames: frames of part 1, of later parts, and carried frames.
+const LONG_TAKE_FIRST_FRAMES: Record<LongTakePartSeconds, number> = { 5: 124, 7: 175, 10: 243 }
+const LONG_TAKE_LATER_FRAMES: Record<LongTakePartSeconds, Record<LongTakeContinuity, number>> = { 5: { visual: 141, hard: 158 }, 7: { visual: 175, hard: 175 }, 10: { visual: 260, hard: 260 } }
+const LONG_TAKE_CARRIED: Record<LongTakeContinuity, number> = { visual: 22, hard: 39 }
+
+function longTakeDeliveredSeconds(parts: number, continuity: LongTakeContinuity, seconds: LongTakePartSeconds): number {
+  const frames = LONG_TAKE_FIRST_FRAMES[seconds] + (parts - 1) * (LONG_TAKE_LATER_FRAMES[seconds][continuity] - LONG_TAKE_CARRIED[continuity])
+  return Math.round(frames / 24 * 1000) / 1000
+}
 // Frames each long-take part renders (backend LONG_TAKE_PART_FRAMES, later parts; Hard picture 5 s parts 158).
 const LONG_TAKE_PART_FRAMES: Record<LongTakePartSeconds, number> = { 5: 141, 7: 175, 10: 260 }
 // Issue #86: minutes per long-take part, from the measured runs (God, int8; small pictures where noted):
@@ -2782,9 +2822,13 @@ const LONG_TAKE_PART_FRAMES: Record<LongTakePartSeconds, number> = { 5: 141, 7: 
 // (app test 13aa2cfa, small pictures); 7 s 1.5 MP 9 parts ~2.3 h (lab h60); 10 s 1 MP 3 parts 38 min (lab r10x3).
 const LONG_TAKE_PART_MINUTES: Record<LongTakePartSeconds, Partial<Record<'1' | '1.5', number>>> = { 5: { '1': 5, '1.5': 10 }, 7: { '1': 7.5, '1.5': 15 }, 10: { '1': 13 } }
 
-function longTakeMinutes(parts: number, seconds: LongTakePartSeconds, megapixels: number): number | null {
+// Issue #88: the measured runs are int8. Standard attention ran 101.7 s/step against ~47 s with int8 (7 s parts at 1 MP,
+// 2026-11-29, first + last test 0d8d4783, healthy 276 W); Sage is ~16 % slower than int8 (the app's attention note).
+const LONG_TAKE_ATTENTION_FACTOR: Partial<Record<AttentionMode, number>> = { int8: 1, sage: 1.16, standard: 1.8 }
+
+function longTakeMinutes(parts: number, seconds: LongTakePartSeconds, megapixels: number, attention: AttentionMode = 'int8'): number | null {
   const perPart = LONG_TAKE_PART_MINUTES[seconds][megapixels > 1 ? '1.5' : '1']
-  return perPart ? parts * perPart : null
+  return perPart ? parts * perPart * (LONG_TAKE_ATTENTION_FACTOR[attention] ?? 1) : null
 }
 
 function formatMinutes(minutes: number): string {

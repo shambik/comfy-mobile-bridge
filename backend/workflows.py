@@ -889,6 +889,11 @@ LONG_TAKE_NODE_CLASSES = {
     "MiniMaxH3LoopTrim", "MiniMaxH3ChainSegmentSave", "MiniMaxH3ChainReview", "MiniMaxH3ChainLoopEnd",
     "MiniMaxH3ChainAssemble", "VHS_LoadVideoPath",
 }
+# Issue #88: the nodes long takes use in the other modes (opening image for part 1, an end image per part, lip-sync
+# source track); the worker requires them with the rest of the pack.
+LONG_TAKE_MODE_NODE_CLASSES = {"MiniMaxH3ChainFirstSceneImage", "MiniMaxH3ChainFrameIndexSwitch", "MiniMaxH3SourceTimeline"}
+# Context-Loop's Frame Index Switch takes 8 end images, so a first + last long take has at most 8 parts.
+LONG_TAKE_END_FRAMES_MAX = 8
 
 
 def long_take_parts(prompt: str) -> list[str]:
@@ -927,6 +932,15 @@ MEMORY_NODE_CLASSES = {"MiniMaxH3ChunkFeedForwardT8Advanced", "MiniMaxH3LowVRAMA
 def long_take_frames(parts: int, continuity: str = "visual", part_seconds: int = LONG_TAKE_PART_SECONDS) -> list[int]:
     first, later = LONG_TAKE_PART_FRAMES[part_seconds][continuity]
     return [first] + [later] * (parts - 1)
+
+
+def long_take_delivered_frames(parts: int, continuity: str = "visual", part_seconds: int = LONG_TAKE_PART_SECONDS) -> int:
+    """Frames a long take delivers: part 1 whole, then each later part's new frames (it re-renders the carried ones).
+    A lip-sync long take needs exactly this much of the voice track (issue #88: Context-Loop locks the source track
+    to the take's clock), e.g. 4 x 7 s Hard picture = 175 + 3 x 136 = 583 frames = 24.3 s."""
+    frames = long_take_frames(parts, continuity, part_seconds)
+    carried = LONG_TAKE_CONTINUITY[continuity][1]
+    return frames[0] + sum(length - carried for length in frames[1:])
 
 
 def apply_memory_nodes(workflow: dict) -> dict:
@@ -1067,16 +1081,32 @@ def long_take_saved_count(saved: list[Path], start_clip: int, since: float) -> i
 
 def long_take_workflow(nodes: dict, prompts: list[str], seed: int, steps: int, width: int, height: int,
                        run_name: str, include_audio: bool = True, continuity: str = "visual",
-                       part_seconds: int = LONG_TAKE_PART_SECONDS) -> dict:
-    """Wrap a Singularity reference graph (singularity_workflow, mode "reference") in Context-Loop's scene loop.
+                       part_seconds: int = LONG_TAKE_PART_SECONDS, end_frame_names: list[str] | None = None,
+                       source_audio_path: str | None = None) -> dict:
+    """Wrap a Singularity graph (singularity_workflow) in Context-Loop's scene loop.
 
     The model chain, LoRAs, sampler, attention, VAEs and references stay exactly as built; per part, Chain Current
     feeds the prompt, size, length and seed, Chain Context adds the carried frames, and the decoded part is trimmed
     and checkpointed. After the last part Assemble writes one MP4, which the job's own CreateVideo/SaveVideo save
-    under the job prefix. Review Gate is off (unattended)."""
-    if "136" not in nodes:
-        raise ValueError("The long take wraps the Singularity reference graph")
+    under the job prefix. Review Gate is off (unattended).
+
+    Issue #88, every mode, wired as the lab's per-mode test (2026-11-24, 2 x 5 s, Visual and Hard picture, joins
+    invisible in all): text and frame graphs condition through node 104 (Image to Video), which has the same inputs
+    and outputs as 136 and is renamed to it; an opening image reaches part 1 only (Chain First Scene Image);
+    `end_frame_names` gives each part its own end image (Frame Index Switch, up to 8); `source_audio_path` makes it
+    a lip-sync take: the graph is built in text mode and Context-Loop feeds each part its window of the source track
+    (Source Timeline, "Lip-sync to source audio"), which the final MP4 keeps."""
     nodes = deepcopy(nodes)
+    if "136" not in nodes and (nodes.get("104") or {}).get("class_type") == "MiniMaxH3ImageToVideo":
+        text = json.dumps(nodes).replace('["104", 0]', '["136", 0]').replace('["104", 1]', '["136", 1]')
+        nodes = json.loads(text)
+        nodes["136"] = nodes.pop("104")
+    if "136" not in nodes:
+        raise ValueError("The long take wraps a Singularity graph")
+    if end_frame_names is not None and not 1 <= len(end_frame_names) <= LONG_TAKE_END_FRAMES_MAX:
+        raise ValueError(f"A first + last long take takes 1 to {LONG_TAKE_END_FRAMES_MAX} end images")
+    if end_frame_names is not None and len(end_frame_names) != len(prompts):
+        raise ValueError("Give one end image per part")
     if continuity not in LONG_TAKE_CONTINUITY:
         raise ValueError("Long-take continuity must be visual or hard")
     if part_seconds not in LONG_TAKE_PART_FRAMES:
@@ -1140,6 +1170,32 @@ def long_take_workflow(nodes: dict, prompts: list[str], seed: int, steps: int, w
         nodes["91"]["inputs"]["audio"] = ["312", 2]
     else:
         nodes["91"]["inputs"].pop("audio", None)
+    first_frame = nodes["136"]["inputs"].get("first_frame")
+    if first_frame:
+        # Issue #88: the opening image goes to part 1 only; later parts start from the carried frames.
+        nodes["320"] = {"class_type": "MiniMaxH3ChainFirstSceneImage", "inputs": {"state": ["305", 0], "image": first_frame}}
+        nodes["136"]["inputs"]["first_frame"] = ["320", 0]
+    if end_frame_names:
+        # Issue #88: each part ends on its own image (part k -> end image k), through Chain First Scene Image.
+        nodes.pop("201", None)
+        switch = {"clip_index": ["305", 1]}
+        for index, name in enumerate(end_frame_names):
+            load = f"33{index}"
+            nodes[load] = {"class_type": "LoadImage", "inputs": {"image": name}}
+            switch[f"frame_{index + 1}"] = [load, 0]
+        nodes["321"] = {"class_type": "MiniMaxH3ChainFrameIndexSwitch", "inputs": switch}
+        if "320" not in nodes:
+            raise ValueError("A first + last long take needs an opening image")
+        nodes["320"]["inputs"]["last_frame"] = ["321", 0]
+        nodes["136"]["inputs"]["last_frame"] = ["320", 3]
+    if source_audio_path:
+        # Issue #88: lip-sync. Context-Loop protects each part's window of the source track; the final MP4 keeps it.
+        nodes["300"]["inputs"]["audio_profile"] = "Lip-sync to source audio"
+        nodes["314"] = {"class_type": "MiniMaxH3SourceTimeline", "inputs": {
+            "video_path": "", "audio_path": source_audio_path, "embedded_audio": "ignore", "skip_first_frames": 0}}
+        for node in ("303", "304", "311"):
+            nodes[node]["inputs"]["source_timeline"] = ["314", 0]
+        nodes["306"]["inputs"]["audio_vae"] = ["24", 0]
     return nodes
 
 
