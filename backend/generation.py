@@ -73,11 +73,15 @@ SKIN_OPTION_DEFAULTS = {
     # Issue #86: per reference picture, its role (full / face / layout) and an optional marked area
     # [x, y, w, h] (0-1); empty = every picture full, as before.
     "ref_roles": (), "ref_crops": (),
+    # Issue #91: how each long-take part starts: "continue" (default), "cut" (nothing carried) or "cutback" (a hard
+    # cut back to the wide, with the automatic master frame); empty = every part continues.
+    "part_cuts": (),
 }
 # model "base" is H3's own pruned Ref2VA (reference) or FL2VA (other modes); speed_lora "pika" is the
 # matching Pika H3 Flex LoRA; flow "pika" samples with Pika's 6 knots instead of the T8 sampler.
 SKIN_OPTION_CHOICES = {
-    "model": ("pruned", "full", "base"),
+    # Issue #91: "prism" = PRISM (Singularity x 10Eros merge), run with its author's settings (no LoRA, beta57).
+    "model": ("pruned", "full", "base", "prism"),
     "speed_lora": ("tier", "ema600", "ref8", "ref_v01", "pika", "none"),
     "scheduler": ("beta", "beta57", "native_flow"),
     "flow": ("t8", "pika"),
@@ -435,7 +439,31 @@ def normalize_skin_options(raw: str | dict | None) -> dict:
     if options["flow"] == "pika" and options["tail_steps"]:
         raise ValueError("The Pika flow has no tail-detail steps")
     options["ref_roles"], options["ref_crops"] = _reference_roles(options["ref_roles"], options["ref_crops"])
+    options["part_cuts"] = _part_cuts(options["part_cuts"])
+    if options["model"] == "prism":
+        # Issue #91, lab 2026-11-25: PRISM as its author runs it - no speed LoRA, no People LoRA, beta57.
+        options.update(speed_lora="none", people_strength=0.0, scheduler="beta57")
     return options
+
+
+PART_CUTS = ("continue", "cut", "cutback")
+
+
+def _part_cuts(cuts) -> list[str]:
+    """Issue #91: one start per long-take part; part 1 always starts the take, a cut back needs an earlier cut."""
+    if not isinstance(cuts, (list, tuple)):
+        raise ValueError("Singularity part_cuts must be a list")
+    cuts = list(cuts)
+    if len(cuts) > 9 or any(cut not in PART_CUTS for cut in cuts):
+        raise ValueError("Singularity part_cuts: up to 9 of " + ", ".join(PART_CUTS))
+    if cuts and cuts[0] != "continue":
+        raise ValueError("Part 1 starts the take")
+    wide = True
+    for index, cut in enumerate(cuts, 1):
+        if cut == "cutback" and wide:
+            raise ValueError(f"Part {index} cuts back to the wide, but the take is already on the wide")
+        wide = True if cut == "cutback" else False if cut == "cut" else wide
+    return cuts
 
 
 def _reference_roles(roles, crops) -> tuple[list[str], list[list[float] | None]]:

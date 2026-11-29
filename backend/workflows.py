@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 from copy import deepcopy
 
-from .config import (OFFICIAL_LTX_TEMPLATES, OMNI_MODEL, PIKA_FL2VA_LORA, PIKA_REF2VA_LORA, PIKA_SIGMAS, PIKA_TURBO4_FL2VA_LORA, AUDIO_VAE, CLIPPROJ_PROJECTION, CLIPPROJ_TEXT_ENCODER,
+from .config import (OFFICIAL_LTX_TEMPLATES, OMNI_MODEL, PRISM_MODEL, PIKA_FL2VA_LORA, PIKA_REF2VA_LORA, PIKA_SIGMAS, PIKA_TURBO4_FL2VA_LORA, AUDIO_VAE, CLIPPROJ_PROJECTION, CLIPPROJ_TEXT_ENCODER,
                      FL2VA_MODEL, FUSED_MOTION_ADAPTER, FUSED_SLA_MODEL,
                      FUSED_VIDEO_VAE, FUSED_WORKFLOW_FILES, LTX23_CHECKPOINT,
                      LTX23_DISTILLED_LORA, LTX23_INGREDIENTS_LORA,
@@ -756,6 +756,8 @@ def skin_prompt(prompt: str, people: bool) -> str:
 def _skin_model(options: dict, mode: str = "reference") -> str:
     if options["model"] == "base":
         return REF2VA_MODEL if mode == "reference" else FL2VA_MODEL
+    if options["model"] == "prism":   # issue #91
+        return PRISM_MODEL
     return SINGULARITY_FULL_MODEL if options["model"] == "full" else SINGULARITY_MODEL
 
 
@@ -929,18 +931,60 @@ LONG_TAKE_BATCH_PARTS = 3  # parts per batch inside one job; RAM climbs ~2.5-3 G
 MEMORY_NODE_CLASSES = {"MiniMaxH3ChunkFeedForwardT8Advanced", "MiniMaxH3LowVRAMAttentionT8Advanced"}
 
 
-def long_take_frames(parts: int, continuity: str = "visual", part_seconds: int = LONG_TAKE_PART_SECONDS) -> list[int]:
+def long_take_frames(parts: int, continuity: str = "visual", part_seconds: int = LONG_TAKE_PART_SECONDS,
+                     cuts: list[str] | None = None) -> list[int]:
+    """Frames each part renders. A cut part (issue #91) carries nothing, so it renders a first part's length."""
     first, later = LONG_TAKE_PART_FRAMES[part_seconds][continuity]
-    return [first] + [later] * (parts - 1)
+    cuts = cuts or []
+    return [first] + [first if index < len(cuts) and cuts[index] != "continue" else later for index in range(1, parts)]
 
 
-def long_take_delivered_frames(parts: int, continuity: str = "visual", part_seconds: int = LONG_TAKE_PART_SECONDS) -> int:
+def long_take_wide(cuts: list[str], parts: int) -> list[bool]:
+    """Issue #91: which parts are on the wide: part 1 is, a cut leaves it, continue keeps the state, a cut back returns."""
+    wide, state = [], True
+    for index in range(parts):
+        cut = cuts[index] if index < len(cuts) else "continue"
+        state = True if cut == "cutback" else False if (cut == "cut" and index) else state
+        wide.append(state)
+    return wide
+
+
+def long_take_master_part(cuts: list[str], part: int) -> int | None:
+    """Issue #91: the part whose last frame is the master frame for cut-back part `part` (1-based): the latest wide
+    part before it."""
+    wide = long_take_wide(cuts, part)
+    for index in range(part - 2, -1, -1):
+        if wide[index]:
+            return index + 1
+    return None
+
+
+MASTER_FRAME_NODE = "147"   # LoadImage for the automatic master frame (reference images use 137-145)
+
+
+def add_master_frame(graph: dict, name: str) -> dict:
+    """Issue #91: a copy of a long-take batch with the master frame as one more reference picture (the last one, as
+    the prompts name it). The batch resumes parts made without it, so its resume check is relaxed (as in the lab)."""
+    nodes = deepcopy(graph)
+    inputs = nodes["136"]["inputs"]
+    count = sum(1 for key in inputs if key.startswith("ref_images.ref_image_"))
+    nodes[MASTER_FRAME_NODE] = {"class_type": "LoadImage", "inputs": {"image": name}}
+    reference_input(inputs, "ref_images", count, [MASTER_FRAME_NODE, 0])
+    for node in ("303", "304"):
+        nodes[node]["inputs"]["verify_resume_history"] = False
+    return nodes
+
+
+def long_take_delivered_frames(parts: int, continuity: str = "visual", part_seconds: int = LONG_TAKE_PART_SECONDS,
+                               cuts: list[str] | None = None) -> int:
     """Frames a long take delivers: part 1 whole, then each later part's new frames (it re-renders the carried ones).
     A lip-sync long take needs exactly this much of the voice track (issue #88: Context-Loop locks the source track
     to the take's clock), e.g. 4 x 7 s Hard picture = 175 + 3 x 136 = 583 frames = 24.3 s."""
-    frames = long_take_frames(parts, continuity, part_seconds)
+    frames = long_take_frames(parts, continuity, part_seconds, cuts)
     carried = LONG_TAKE_CONTINUITY[continuity][1]
-    return frames[0] + sum(length - carried for length in frames[1:])
+    cuts = cuts or []
+    return frames[0] + sum(length - (0 if index < len(cuts) and cuts[index] != "continue" else carried)
+                           for index, length in enumerate(frames[1:], 1))
 
 
 def apply_memory_nodes(workflow: dict) -> dict:
@@ -965,18 +1009,24 @@ LONG_TAKE_SMALL_BATCH_PARTS = 2
 
 
 def long_take_batches(workflow: dict, parts: int, prefix: str, size: int = LONG_TAKE_BATCH_PARTS,
-                      start: int = 1, number: int = 1) -> list[dict]:
+                      start: int = 1, number: int = 1, breaks: tuple = ()) -> list[dict]:
     """Split a long take of more than `size` parts into batches on the same Context-Loop run: each batch renders its
     part range (start_clip + scene_range) and resumes the saved parts before it; only the last batch deletes the
     checkpoints and saves under the job's prefix (earlier batches save under <prefix>_batchN, removed afterwards).
     `start` and `number` re-split the rest of a take from part `start` on (issue #86: smaller batches after a
     batch used too much RAM); batch numbers continue from `number`."""
-    if start == 1 and parts <= size:
+    if start == 1 and parts <= size and not any(1 < b <= parts for b in breaks):
         return [workflow]
     batches = []
-    starts = list(range(start, parts + 1, size))
+    # Issue #91: a cut-back part starts a batch (its master frame is taken from the saved parts before it).
+    starts, first = [], start
+    while first <= parts:
+        starts.append(first)
+        nxt = min(first + size, parts + 1)
+        nxt = min([b for b in breaks if first < b < nxt] or [nxt])
+        first = nxt
     for offset, first in enumerate(starts):
-        last = min(first + size - 1, parts)
+        last = (starts[offset + 1] - 1) if offset + 1 < len(starts) else parts
         graph = deepcopy(workflow)
         for node in ("303", "304"):
             graph[node]["inputs"].update(start_clip=first, scene_range=f"{first}:{last}")
@@ -991,14 +1041,24 @@ def long_take_batches(workflow: dict, parts: int, prefix: str, size: int = LONG_
 
 
 def long_take_rest_after(workflow: dict, batches: list[dict], index: int, ram_mib: float, parts: int,
-                         prefix: str) -> list[dict] | None:
+                         prefix: str, breaks: tuple = ()) -> list[dict] | None:
     """Issue #86: after batch `index` used `ram_mib` of RAM, the batches that should follow it: 2 parts each when it
     went over LONG_TAKE_RAM_LIMIT_MIB (measured peaks were 47-51 GB of 64 for 3 parts), else None (keep the plan)."""
     done = long_take_batch_last(batches[index])
     if not done or done >= parts or ram_mib < LONG_TAKE_RAM_LIMIT_MIB:
         return None
-    rest = long_take_batches(workflow, parts, prefix, size=LONG_TAKE_SMALL_BATCH_PARTS, start=done + 1, number=index + 2)
+    rest = long_take_batches(workflow, parts, prefix, size=LONG_TAKE_SMALL_BATCH_PARTS, start=done + 1,
+                             number=index + 2, breaks=breaks)
     return rest if len(rest) > len(batches) - index - 1 else None
+
+
+def long_take_batch_first(graph: dict) -> int | None:
+    """The first part a batch graph renders (None for a graph without a part range)."""
+    scene_range = str(((graph.get("303") or {}).get("inputs") or {}).get("scene_range") or "")
+    try:
+        return int(scene_range.split(":")[0]) if ":" in scene_range else None
+    except ValueError:
+        return None
 
 
 def long_take_batch_last(graph: dict) -> int | None:
@@ -1082,7 +1142,7 @@ def long_take_saved_count(saved: list[Path], start_clip: int, since: float) -> i
 def long_take_workflow(nodes: dict, prompts: list[str], seed: int, steps: int, width: int, height: int,
                        run_name: str, include_audio: bool = True, continuity: str = "visual",
                        part_seconds: int = LONG_TAKE_PART_SECONDS, end_frame_names: list[str] | None = None,
-                       source_audio_path: str | None = None) -> dict:
+                       source_audio_path: str | None = None, cuts: list[str] | None = None) -> dict:
     """Wrap a Singularity graph (singularity_workflow) in Context-Loop's scene loop.
 
     The model chain, LoRAs, sampler, attention, VAEs and references stay exactly as built; per part, Chain Current
@@ -1111,10 +1171,14 @@ def long_take_workflow(nodes: dict, prompts: list[str], seed: int, steps: int, w
         raise ValueError("Long-take continuity must be visual or hard")
     if part_seconds not in LONG_TAKE_PART_FRAMES:
         raise ValueError("Long-take parts are 5, 7 or 10 seconds")
-    frames = long_take_frames(len(prompts), continuity, part_seconds)
+    frames = long_take_frames(len(prompts), continuity, part_seconds, cuts)
     shots = [{"id": f"part_{index + 1}", "prompt": text, "length": length,
               "seed": str((seed + index * 7919) % 2**48)}
              for index, (text, length) in enumerate(zip(prompts, frames))]
+    for index, cut in enumerate(cuts or []):
+        if index and cut != "continue" and index < len(shots):
+            # Issue #91: a hard cut (to a close-up, or back to the wide): nothing carried into this part
+            shots[index].update(context_length=0, audio_context_length=0)
     nodes["300"] = {"class_type": "MiniMaxH3GenerationProfile", "inputs": {
         "scene_continuity": LONG_TAKE_CONTINUITY[continuity][0],
         "audio_profile": "Generate audio" if include_audio else "No final audio"}}

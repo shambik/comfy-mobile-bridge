@@ -31,7 +31,7 @@ from .config import (OMNI_FILES, PIKA_FILES, PIKA_TURBO4_FILES, PIKA_REF2VA_LORA
                      CLIPPROJ_PROJECTION, CLIPPROJ_TEXT_ENCODER, FUSED_MAINODES_DIR,
                      FUSED_MOTION_ADAPTER, FUSED_SLA_MODEL, FUSED_SLA_NODE_DIR,
                      FUSED_VIDEO_VAE, FUSED_WORKFLOW_FILES, INPUT, LOGS, MODELS, SKIN_FILES,
-                     SINGULARITY_FULL_MODEL, SKIN_MODELS,
+                     PRISM_MODEL, SINGULARITY_FULL_MODEL, SKIN_MODELS,
                      LTX_MODEL_FILES, LTX_REFERENCE_FILES, LTX_WORKFLOW,
                      CODEX_DEFAULT_EFFORT, CODEX_DEFAULT_MODEL, CODEX_DEFAULT_RUNTIME,
                      AUDIOLOCK_NODE_DIR, MANAGED_SKILLS, PRODUCTIONS,
@@ -42,7 +42,7 @@ from .db import (connect, count_jobs, get_job, get_sequence, init_db, jobs_revis
 from .generation import (LONG_TAKE_PART_SECONDS, LONG_TAKE_PROMPT_LIMIT, LTX_DURATION_RANGE, LTX_REFERENCE_MAX_DURATION,
                          OMNI_DURATION_RANGE, PIKA_TURBO4_MAX_DURATION, SKIN_DURATION_RANGE,
                          normalize_generation_settings, normalize_skin_options)
-from .workflows import (LONG_TAKE_END_FRAMES_MAX, LONG_TAKE_SEPARATOR, long_take_delivered_frames, SKIN_PEOPLE_LORA, long_take_parts, long_take_saved_parts, skin_loras,
+from .workflows import (LONG_TAKE_END_FRAMES_MAX, LONG_TAKE_SEPARATOR, long_take_delivered_frames, long_take_wide, SKIN_PEOPLE_LORA, long_take_parts, long_take_saved_parts, skin_loras,
                         skin_prompt)
 from .config import OUTPUT as COMFY_OUTPUT
 from .h3_still import H3StillError, delete_h3_still, get_h3_still, has_active_h3_still, inspect_h3_still, start_h3_still
@@ -57,7 +57,7 @@ from .library import (assign_asset, create_folder, create_project, delete_folder
                       rename_asset, rename_folder, rename_project, resolve_asset_path,
                       validate_location)
 from .media import extract_last_frame
-from .reference_prep import add_layout_sentence, prepare_reference
+from .reference_prep import add_layout_sentence, add_sentence, master_sentence, prepare_reference
 from .post_process import (H3_DETAIL, UPLOAD_MAX_BYTES, UPLOAD_TYPES, VISUAL_ENHANCER_METHODS, aspect_label,
                            h3_detail_input_command, plan_h3_detail, plan_post_process, post_title, prepare_upload,
                            probe_video)
@@ -2875,6 +2875,8 @@ async def create_jobs(
             skin_options_value = normalize_skin_options(skin_options)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if skin_options_value["model"] == "prism" and not (SKIN_MODELS / "diffusion_models" / PRISM_MODEL).exists():
+            raise HTTPException(409, "The PRISM model is not in the models folder yet")
         if skin_options_value["model"] == "full" and not (SKIN_MODELS / "diffusion_models" / SINGULARITY_FULL_MODEL).exists():
             raise HTTPException(409, "The full Singularity model is not downloaded yet")
         if not singularity_ready():
@@ -2898,13 +2900,27 @@ async def create_jobs(
                     raise HTTPException(400, f"A first + last long take has at most {LONG_TAKE_END_FRAMES_MAX} parts")
                 if last_frame or len(end_frames) != long_parts:
                     raise HTTPException(400, "A first + last long take needs one end image per part, in part order")
+            part_cuts = skin_options_value["part_cuts"]
+            if part_cuts:
+                # Issue #91: how each part starts (continue / cut / cut back to the wide)
+                if len(part_cuts) != long_parts:
+                    raise HTTPException(400, "Give one start (continue, cut or cut back) per part")
+                if "cutback" in part_cuts:
+                    if mode != "reference":
+                        raise HTTPException(400, "Cutting back to the wide needs reference mode: the master frame "
+                                                 "goes in as a reference picture")
+                    if len(reference_images) + (1 if image else 0) > 8:
+                        raise HTTPException(400, "Cutting back adds the master frame as a picture: use up to 8 of your own")
+            elif skin_options_value["part_cuts"]:
+                raise HTTPException(400, "Cuts are for long takes")
             if mode == "lip_sync" and (first_frame or last_frame):
                 raise HTTPException(400, "A lip-sync long take runs without opening or closing frames")
             if mode == "lip_sync":
                 # Issue #88: Context-Loop locks the voice track to the take's clock: it must cover what the take
                 # delivers (part 1 plus each later part's new frames), which is shorter than parts x length.
                 long_take_audio_seconds = long_take_delivered_frames(
-                    long_parts, skin_options_value["continuity"], skin_options_value["part_seconds"]) / 24
+                    long_parts, skin_options_value["continuity"], skin_options_value["part_seconds"],
+                    skin_options_value["part_cuts"]) / 24
             if generation.workflow_variant == "skin_app":
                 raise HTTPException(400, "The long take uses the T8 tiers (God, Balanced, Max), not App flow")
             if batch:
@@ -3027,10 +3043,21 @@ async def create_jobs(
         prompts = parts
     else:
         prompts = parse_prompts(prompt or "The subject is actively singing or speaking along to the uploaded audio. Synchronize mouth opening, vowels, consonants, jaw and facial movement to each audible vocal phrase. During instrumental-only moments keep the mouth naturally closed. Do not smile continuously, invent words, or add unrelated speech. Keep the face and camera stable.", batch)
+    cuts = (skin_options_value or {}).get("part_cuts") or []
+    wide = long_take_wide(cuts, len(prompts)) if long_take else [True] * len(prompts)
     if "layout" in ref_roles:
-        # Issue #86: every part is told the layout picture holds the place, unless it already names it.
+        # Issue #86: every part is told the layout picture holds the place, unless it already names it; issue #91:
+        # a close-up part keeps the place but not the framing.
         layout_number = ref_roles.index("layout") + 1 + (1 if image and mode == "reference" else 0)
-        prompts = [add_layout_sentence(text, layout_number) for text in prompts]
+        prompts = [add_layout_sentence(text, layout_number, closeup=not wide[index]) for index, text in enumerate(prompts)]
+    if long_take and "cutback" in cuts:
+        # Issue #91: the master frame comes in as the last picture from the cut back on; the cut back and the wide
+        # parts after it name it (the lab's fix 2c).
+        master_number = len(reference_images) + (1 if image else 0) + 1
+        first_back = cuts.index("cutback")
+        prompts = [add_sentence(text, master_sentence(master_number))
+                   if index >= first_back and wide[index] and f"<Picture {master_number}>" not in text else text
+                   for index, text in enumerate(prompts)]
     if generation.engine == "singularity":
         # Store the prompt as the model gets it, with the People LoRA trigger when that LoRA is on.
         people = (skin_options_value["people_strength"] > 0 if generation.workflow_variant == "skin_app"

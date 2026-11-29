@@ -59,17 +59,31 @@ def prepare_reference(source: Path, role: str, crop: list[float] | None, destina
     return target, image.size
 
 
-def layout_sentence(number: int) -> str:
+def layout_sentence(number: int, closeup: bool = False) -> str:
+    if closeup:
+        # Issue #91: the first close-up test came out wide because the line locked the framing to the layout still.
+        return (f"<Picture {number}> shows the place: the background, the setting and the light stay as in "
+                f"<Picture {number}>, but this part has its own closer framing.")
     return (f"<Picture {number}> is the setting and blocking reference: the place and exactly where everyone is. "
             f"The setting, the light and everyone's places stay exactly as in <Picture {number}> for the whole video.")
 
 
-def add_layout_sentence(prompt: str, number: int) -> str:
+def master_sentence(number: int) -> str:
+    """Issue #91: the automatic master frame (the last frame of the latest wide part), as in the lab's fix 2c."""
+    return (f"<Picture {number}> is the exact wide shot this moment cuts back to: the same framing, the same seats, the "
+            f"same light and everyone exactly as in <Picture {number}>.")
+
+
+def add_layout_sentence(prompt: str, number: int, closeup: bool = False) -> str:
     """Tell the prompt the layout picture holds the place, unless it already names that picture. With a
     structured H3 prompt the line closes its subject_definitions block, as in the lab prompts."""
     if f"<Picture {number}>" in prompt:
         return prompt
-    sentence = layout_sentence(number)
+    return add_sentence(prompt, layout_sentence(number, closeup))
+
+
+def add_sentence(prompt: str, sentence: str) -> str:
+    """Put a line at the end of a structured prompt's subject_definitions block, or before a plain prompt."""
     marker = "subject_definitions:"
     start = prompt.find(marker)
     if start < 0:

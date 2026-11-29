@@ -17,7 +17,7 @@ from .config import (AUDIOLOCK_NODE_DIR, AUDIO_VAE, CLIPPROJ_NODE_DIR, CLIPPROJ_
                      CLIPPROJ_TEXT_ENCODER, FUSED_MAINODES_DIR, FUSED_MOTION_ADAPTER,
                      FUSED_SLA_MODEL, FUSED_SLA_NODE_DIR, FUSED_VIDEO_VAE,
                      FUSED_WORKFLOW_FILES, INPUT, LTX_MODEL_FILES, LTX_REFERENCE_FILES,
-                     LOGS, MODELS, OMNI_FILES, PIKA_FILES, PIKA_TURBO4_FILES, REF2VA_MODEL, REF2VA_TURBO_LORA, SEQUENCES, SINGULARITY_FULL_MODEL,
+                     LOGS, MODELS, OMNI_FILES, PIKA_FILES, PIKA_TURBO4_FILES, REF2VA_MODEL, REF2VA_TURBO_LORA, SEQUENCES, PRISM_MODEL, SINGULARITY_FULL_MODEL,
                      SKIN_FILES, SKIN_MODELS, OUTPUT, TEMP, VISUAL_ENHANCER_CLI, visual_enhancer_ready)
 from .db import (connect, get_job, get_sequence, historical_generation_seconds,
                  now_iso, update_job, update_sequence)
@@ -27,6 +27,7 @@ from .media import assemble_clips, extract_last_frame
 from .reference_check import sheet_frames
 from .library import finalize_completed_asset, resolve_asset_path
 from .generation import pika_options
+from .reference_prep import prepare_reference
 from .spill_rules import SHORT_JOB_SECONDS, SpillWatch, StepClock, rule_cancel_reason, step_limit
 from .video_edit import H3_EDIT, edit_workflow
 from .post_process import (H3_DETAIL, VISUAL_ENHANCER_TIMEOUT_SECONDS, chunk_cut_command, chunk_join_command,
@@ -42,7 +43,8 @@ from .workflows import (long_take_info, long_take_saved_count, long_take_saved_p
                         reference_workflow, singularity_app_workflow, singularity_workflow,
                         spectrum_workflow, standard_workflow, turbo_workflow,
                         LONG_TAKE_MODE_NODE_CLASSES, LONG_TAKE_NODE_CLASSES, LONG_TAKE_PART_SECONDS, MEMORY_NODE_CLASSES, apply_memory_nodes,
-                        LONG_TAKE_SMALL_BATCH_PARTS, long_take_rest_after,
+                        LONG_TAKE_SMALL_BATCH_PARTS, long_take_rest_after, add_master_frame, long_take_batch_first,
+                        long_take_master_part,
                         long_take_batches, long_take_parts, long_take_workflow)
 
 
@@ -927,6 +929,8 @@ class QueueWorker:
             skin_files = list((PIKA_TURBO4_FILES if pika_turbo else PIKA_FILES) if pika else SKIN_FILES)
             if skin_options.get("model") == "full":
                 skin_files.append((SKIN_MODELS, "diffusion_models", SINGULARITY_FULL_MODEL))
+            if skin_options.get("model") == "prism":   # issue #91
+                skin_files.append((SKIN_MODELS, "diffusion_models", PRISM_MODEL))
             missing_files = [str(base / folder / name) for base, folder, name in skin_files
                              if not (base / folder / name).exists()]
             if missing_files:
@@ -1122,6 +1126,7 @@ class QueueWorker:
                         continuity=(skin_options or {}).get("continuity") or "visual",
                         part_seconds=int((skin_options or {}).get("part_seconds") or LONG_TAKE_PART_SECONDS),
                         end_frame_names=end_frames or None,
+                        cuts=list((skin_options or {}).get("part_cuts") or []) or None,
                         source_audio_path=(INPUT / job["reference_audio_name"]).as_posix() if long_lip_sync else None)
                     if int((skin_options or {}).get("part_seconds") or LONG_TAKE_PART_SECONDS) >= 7:
                         workflow = apply_memory_nodes(workflow)  # issue #84
@@ -1238,7 +1243,11 @@ class QueueWorker:
 
         # Issue #84: more than 3 parts run as batches of 3 on the same Context-Loop run, one prompt after another
         # inside this job (RAM climbs per part within one prompt and resets between them).
-        batch_graphs = long_take_batches(workflow, long_take["parts"], prefix) if long_take else [workflow]
+        # Issue #91: a cut back starts a batch, so its master frame can be taken from the parts saved before it.
+        part_cuts = list((json.loads(job.get("skin_options_json") or "null") or {}).get("part_cuts") or []) if long_take else []
+        cut_breaks = tuple(index + 1 for index, cut in enumerate(part_cuts) if cut == "cutback")
+        batch_graphs = long_take_batches(workflow, long_take["parts"], prefix, breaks=cut_breaks) if long_take else [workflow]
+        master_frame = None
         if len(batch_graphs) > 1:
             runtime["long_take"]["batches"] = len(batch_graphs)
             update_job(job["id"], runtime=runtime)
@@ -1380,6 +1389,12 @@ class QueueWorker:
                 batch_ram_mib = 0
                 if batch_index:  # the next batch of the same take: a new prompt
                     prompt_id = None
+                first_part = long_take_batch_first(batch_graph)
+                if first_part and first_part in cut_breaks:
+                    master_frame = await self._long_take_master_frame(job, long_take["run"], part_cuts, first_part)
+                    runtime["long_take"]["master_frame"] = {"part": first_part, "from_part": master_frame[1]}
+                if master_frame:   # from the first cut back on, every batch gets the latest master frame
+                    batch_graph = add_master_frame(batch_graph, master_frame[0])
                     runtime["long_take"]["batch"] = batch_index + 1
                     update_job(job["id"], runtime=runtime)
                 if not prompt_id:
@@ -1524,7 +1539,7 @@ class QueueWorker:
                         partial.unlink(missing_ok=True)
                     # Issue #86: a batch over ~55 GB of RAM -> the rest of the take runs 2 parts per batch.
                     rest = long_take_rest_after(workflow, batch_graphs, batch_index, batch_ram_mib, long_take["parts"],
-                                                prefix) if long_take else None
+                                                prefix, cut_breaks) if long_take else None
                     if rest:
                         batch_graphs[batch_index + 1:] = rest
                         runtime["long_take"].update(batches=len(batch_graphs), batch_parts=LONG_TAKE_SMALL_BATCH_PARTS,
@@ -1654,6 +1669,23 @@ class QueueWorker:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
             pass
+
+    async def _long_take_master_frame(self, job: dict, run: str, cuts: list[str], part: int) -> tuple[str, int]:
+        """Issue #91: the last frame of the latest wide part before cut-back part `part`, saved small (~0.33 MP, like
+        the lab's 768x436 master frame) as an input picture. Returns (input name, the part it came from)."""
+        source_part = long_take_master_part(cuts, part)
+        saved = await asyncio.to_thread(long_take_saved_parts, OUTPUT, run)
+        if not source_part or len(saved) < source_part:
+            raise RuntimeError(f"Part {part} cuts back to the wide, but part {source_part}'s clip is not saved")
+        frame = TEMP / f"h3_bridge_{job['id']}_master_{part}.png"
+        out = await asyncio.to_thread(subprocess.run, ["ffmpeg", "-v", "error", "-y", "-sseof", "-0.1", "-i",
+                                      str(saved[source_part - 1]), "-frames:v", "1", "-update", "1", str(frame)],
+                                      capture_output=True, text=True, timeout=120)
+        if out.returncode or not frame.is_file():
+            raise RuntimeError("Could not take the master frame: " + (out.stderr.strip().splitlines() or ["unknown"])[-1])
+        prepared, _ = await asyncio.to_thread(prepare_reference, frame, "layout", None, INPUT)
+        frame.unlink(missing_ok=True)
+        return prepared.name, source_part
 
     @staticmethod
     async def _decimate_output(video, options: dict):
