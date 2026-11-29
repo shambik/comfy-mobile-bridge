@@ -59,8 +59,8 @@ class PlanTests(unittest.TestCase):
         big = {**SHOT, "width": 1920, "height": 1088}
         long = {**SHOT, "frames": 600, "duration": 25.0}      # 1632x928: one run holds 268 frames
         for method, operation in (("film", "interpolate"), ("gan", "upscale")):
-            with self.assertRaises(ValueError):
-                plan_post_process(big, operation, method, 2560)
+            # user decision 2026-11-29: past the measured sizes is a warning, not a refusal
+            self.assertIn("measured on sources up to", plan_post_process(big, operation, method, 2560)["warnings"][0])
             chunks = plan_post_process(long, operation, method, 2560)["chunks"]   # issue #44: chunked, not refused
             self.assertEqual(len(chunks), 3)
             self.assertLessEqual(max(c["count"] + c["borrow"] for c in chunks), 268)
@@ -78,10 +78,10 @@ class PlanTests(unittest.TestCase):
             for method in ("rife", "fsr3"):
                 options = plan_post_process(upscaled, "interpolate", method)
                 self.assertEqual((options["width"], options["height"], options["fps"]), (*size, 48.0))
-            with self.assertRaises(ValueError):
-                plan_post_process(upscaled, "interpolate", "film")
-        with self.assertRaises(ValueError):
-            plan_post_process({**SHOT, "width": 2560, "height": 1472}, "interpolate", "rife")
+            self.assertIn("spilled", plan_post_process(upscaled, "interpolate", "film")["warnings"][0])
+            self.assertNotIn("warnings", plan_post_process(upscaled, "interpolate", "rife"))
+        bigger = plan_post_process({**SHOT, "width": 2560, "height": 1472}, "interpolate", "rife")
+        self.assertIn("2560x1456", bigger["warnings"][0])
 
     def test_chunks_join_to_the_same_frame_count_as_one_run(self):
         from backend.post_process import chunk_keep
@@ -159,8 +159,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual((rife["fps"], rife["frames"]), (60.0, 299))
         self.assertEqual(plan_post_process(portrait, "interpolate", "rife")["width"], 1080)
         self.assertEqual(plan_post_process(phone, "upscale", "gan", 2560)["width"], 2560)
-        with self.assertRaisesRegex(ValueError, "use RIFE"):
-            plan_post_process(phone, "interpolate", "film")
+        self.assertIn("use RIFE", plan_post_process(phone, "interpolate", "film")["warnings"][0])
         self.assertNotIn("chunks", plan_post_process({**phone, "frames": 151}, "interpolate", "rife"))  # 1080p: 196 per run
         self.assertEqual(len(plan_post_process({**phone, "frames": 400}, "interpolate", "rife")["chunks"]), 3)
 
@@ -172,9 +171,13 @@ class PlanTests(unittest.TestCase):
         self.assertIn("chunks", plan_post_process({**smoothed, "width": 1920, "height": 1080}, "upscale", "gan", 2560))
         self.assertNotIn("chunks", plan_post_process({**smoothed, "frames": 249}, "upscale", "gan", 2560))
 
-    def test_interpolating_a_48fps_clip_is_refused(self):
+    def test_a_48fps_clip_can_be_smoothed_again(self):
+        # user decision 2026-11-29: smoothing an already smoothed clip doubles it again, with a note
+        options = plan_post_process({**SHOT, "fps": 48.0, "frames": 241}, "interpolate", "rife")
+        self.assertEqual((options["fps"], options["frames"]), (96.0, 481))
+        self.assertIn("48 fps", options["warnings"][0])
         with self.assertRaises(ValueError):
-            plan_post_process({**SHOT, "fps": 48.0}, "interpolate", "rife")
+            plan_post_process({**SHOT, "fps": 0.0}, "interpolate", "rife")
 
     def test_upscale_targets_are_fixed_and_must_grow(self):
         for long_side in (None, 1280, 3840):
@@ -202,13 +205,14 @@ class VisualEnhancerPlanTests(unittest.TestCase):
         land = plan_post_process(self.LAND, "interpolate", "fsr3")
         self.assertEqual((land["width"], land["fps"], land["frames"]), (1920, 60.0, 300))
 
-    def test_only_the_tested_sources(self):
+    def test_any_source_with_notes_past_the_measured_ones(self):
+        # user decision 2026-11-29: RTX VSR on smoothed or bigger clips, FSR 3 past 2560: allowed, with a note
         for method, operation, too_big in (("rtx", "upscale", {**self.LAND, "height": 1088}),
                                            ("fsr3", "interpolate", {**self.LAND, "width": 2560, "height": 1488})):
             for source in (too_big, {**SHOT, "fps": 48.0, "frames": 247}):
-                with self.assertRaises(ValueError, msg=(method, source)):
-                    plan_post_process(source, operation, method, 2560)
-            plan_post_process({**self.LAND, "frames": 432}, operation, method, 2560)   # long clips: one VE run
+                options = plan_post_process(source, operation, method, 2560)
+                self.assertTrue(options["warnings"], (method, source))
+            self.assertNotIn("chunks", plan_post_process({**self.LAND, "frames": 432}, operation, method, 2560))
 
     def test_rtx_renders_at_the_source_shape_then_crops(self):
         # VE stretches to --size, so it gets the source's own shape; the finishing pass crops to the target
@@ -358,11 +362,11 @@ class PostProcessApiTests(ApiBase):
         self.add_job("src")
         response = self.post("src", {"operation": "upscale", "method": "seedvr2", "long_side": 2560})
         self.assertEqual(response.status_code, 400)
+        self.assertEqual(list(self.input.iterdir()), [])
         with patch("backend.main.probe_video", return_value={**SHOT, "width": 1920, "height": 1080}):
             response = self.post("src", {"operation": "interpolate", "method": "film"})
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("use RIFE", response.json()["detail"])
-        self.assertEqual(list(self.input.iterdir()), [])
+        self.assertEqual(response.status_code, 200, response.text)     # user 2026-11-29: a note, not a refusal
+        self.assertIn("use RIFE", response.json()["options"]["warnings"][0])
 
     def test_visual_enhancer_methods_need_the_users_cli(self):
         self.add_job("src")
@@ -847,11 +851,27 @@ class RifeHighFpsTests(unittest.TestCase):
                              (float(target), 5, keep_every, frames, 120.0, 1632, 928))
         self.assertNotIn("chunks", options)
 
-    def test_untested_requests_are_refused_with_a_reason(self):
+    def test_any_clip_gets_60_and_120_fps(self):
+        # user decision 2026-11-29: any rate, length and size; long or big clips in chunks sized for the multiplier
+        from backend.post_process import chunk_keep, rife_high_steps
+        self.assertEqual([rife_high_steps(fps, target) for fps, target in
+                          ((24, 60), (24, 120), (30, 60), (30, 120), (48, 60), (48, 120))],
+                         [(5, 2), (5, 1), (2, 1), (4, 1), (5, 4), (5, 2)])
+        self.assertEqual(rife_high_steps(25, 60), (3, None))            # no exact pair: resampled to 60 fps
+        thirty = plan_post_process({**SHOT_24, "fps": 30.0, "frames": 150}, "interpolate", "rife", None, 60)
+        self.assertEqual((thirty["multiplier"], thirty["keep_every"], thirty["graph_fps"], thirty["frames"]), (2, 1, 60.0, 299))
+        # the user's case: 15 s at 2560x1440 to 60 fps
+        long = plan_post_process({**SHOT_24, "width": 2560, "height": 1440, "frames": 362, "duration": 15.08},
+                                 "interpolate", "rife", None, 60)
+        self.assertIn("measured on 24 fps clips", long["warnings"][0])
+        self.assertLessEqual(max(c["count"] + c["borrow"] for c in long["chunks"]), 51)
+        self.assertEqual(sum(chunk_keep(long, c) for c in long["chunks"]), (362 - 1) * 5 + 1)   # before the 60 fps step
+        self.assertEqual(long["frames"], 903)
+        with self.assertRaises(ValueError):
+            plan_post_process({**SHOT_24, "fps": 60.0}, "interpolate", "rife", None, 60)        # already 60 fps
+
+    def test_impossible_requests_are_refused_with_a_reason(self):
         refused = [
-            ({**SHOT_24, "fps": 30.0}, "interpolate", "rife", 60, "24 fps"),
-            ({**SHOT_24, "frames": 145}, "interpolate", "rife", 120, "124 frames"),
-            ({**SHOT_24, "width": 1920, "height": 1080}, "interpolate", "rife", 60, "1632x928"),
             (SHOT_24, "interpolate", "film", 60, "RIFE"),
             (SHOT_24, "upscale", "rife", 60, "Upscale supports"),   # the existing method check refuses first
             (SHOT_24, "interpolate", "rife", 90, "60 or 120"),

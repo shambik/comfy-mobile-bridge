@@ -30,7 +30,7 @@ from .generation import pika_options
 from .spill_rules import SHORT_JOB_SECONDS, SpillWatch, StepClock, rule_cancel_reason, step_limit
 from .video_edit import H3_EDIT, edit_workflow
 from .post_process import (H3_DETAIL, VISUAL_ENHANCER_TIMEOUT_SECONDS, chunk_cut_command, chunk_join_command,
-                           chunk_keep, decimate_command, h3_detail_workflow, post_node_classes, post_required_files,
+                           chunk_keep, decimate_command, h3_detail_workflow, needs_rate_step, post_node_classes, post_required_files,
                            post_process_workflow, uses_visual_enhancer, visual_enhancer_command,
                            visual_enhancer_finish_command)
 from .workflows import (long_take_info, long_take_saved_count, long_take_saved_parts, long_take_start_clip, graph_spec_workflow, official_ltx_template_workflow, workflow_node_values, apply_attention_mode, apply_steady_memory, attention_node_classes, steady_memory_needed, STEADY_MEMORY_NODE,
@@ -1552,7 +1552,7 @@ class QueueWorker:
                 await asyncio.sleep(5)
             if not video:
                 raise RuntimeError("ComfyUI completed but no MP4 was found")
-            if job["engine"] == "post" and int((post_options or {}).get("keep_every") or 1) > 1:
+            if job["engine"] == "post" and post_options and needs_rate_step(post_options):
                 # RIFE 60 fps (issue #52): the graph made 120 fps; keep every second frame, on the CPU.
                 await self._decimate_output(video, post_options)
             probe = await asyncio.to_thread(
@@ -1789,6 +1789,8 @@ class QueueWorker:
             if joined.returncode:
                 output.unlink(missing_ok=True)
                 raise RuntimeError("Joining the chunks failed: " + joined.stderr.strip()[-1500:])
+            if needs_rate_step(options):   # 60 / 120 fps: the joined RIFE xN clip stepped to the target rate
+                await self._decimate_output(output, options)
             update_job(job["id"], status="verifying", phase="verifying", progress=1, eta_seconds=0)
             probe = await asyncio.to_thread(media_probe, output, require_audio=not bool(job.get("no_audio")))
             metrics = {"generation_seconds": round(time.monotonic() - started, 1), "ffprobe": probe,

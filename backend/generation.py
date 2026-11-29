@@ -40,7 +40,8 @@ ATTENTION_MODES = ("standard", "sage", "sla", "sage_sla", "int8")
 INT8_ATTENTION_TESTED = {
     "turbo": ("opening", "lip_sync", "frames"),
     # lip_sync: lab 2026-11-20 (issue #67), God 1.5 MP 9:16 5 s, same seed: Sage 584 s, int8 432 s, same frames.
-    "singularity": ("reference", "opening", "lip_sync"),
+    # User decision 2026-11-29: no int8 limit on Singularity (the lab's long takes used it in text and first + last too).
+    "singularity": ("text", "opening", "closing", "frames", "reference", "lip_sync"),
     "ltx": ("lip_sync", "opening", "frames"),
 }
 ENGINE_ATTENTION_MODES = {
