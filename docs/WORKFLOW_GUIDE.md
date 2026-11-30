@@ -492,7 +492,7 @@ Measured (earlier these were limits):
   (432 frames at 736×1280, about 270 at 1632×928, never fewer than 150); a longer clip is cut into chunks
   inside one job, each processed like a short clip, and joined in order with the source's sound. Smoothing
   chunks also read the next chunk's first frame, so the frame between two chunks is still made. RTX VSR and
-  FSR 3 stream frame by frame and never split. The job card shows the chunk count (for example 2/3).
+  FSR 3 stream frame by frame and never split for length (FSR 3 splits at hard cuts, see below). The job card shows the chunk count (for example 2/3).
 - Smoothing was measured on 24 and 30 fps sources. A 48 fps clip can now be smoothed again (×2 = 96 fps), with a note.
 - **RIFE 60 and 120 fps** (issue #52): extra choices next to the usual ×2. RIFE ×5 turns 24 fps into 120 fps (four new
   frames between each pair); 60 fps keeps every second frame of that (an FFmpeg step on the CPU), which lands on exactly
@@ -503,6 +503,21 @@ Measured (earlier these were limits):
   2560×1440), joined at the RIFE rate and then stepped to 60 fps; other source rates get the multiplier and step that land
   exactly on 60 / 120 (30 fps: ×2 / ×4; 48 fps: ×5 every 4th / every 2nd), or a resample when none does. 120 fps
   files are 9-42 MB; most sites play 60 fps at most.
+- **Hard cuts** (issue #43, 2026-11-30): RIFE, FILM and FSR 3 blend the last frame of one shot into the first of the next
+  at a hard cut, one ghost frame (FSR 3 a warped close-up with the wide still showing through). Before a smoothing job
+  is queued the bridge finds the cuts on the CPU (under a second for a 27 s take): a frame is a cut when FFmpeg's scene
+  score is at least 0.2 AND its PSNR to the previous frame is at most 15, on small copies, and no other such frame is
+  within 8 frames. Each shot is then smoothed on its own (a chunk edge at every cut), and the place of the ghost frame
+  holds the shot's last real frame (RIFE/FILM: one padded copy; FSR 3 already ends each shot on a copy of its last
+  frame), so the frame count and the sound stay as before. The card shows "3 shots · cuts at 7.3 s, 14.6 s". If the
+  check cannot read a video, the job still runs as one shot and its notes say so.
+  The rule was checked on every finished lab clip (773): the plain rule flagged 17 clips with a "cut" every 4 frames
+  (a sprint, a man sitting down: fast moves jump at the video VAE's 4-frame steps), which the 8-frame check removes; of
+  the weakest detections left, 6 of 8 were real cuts on the frames and 2 (one uploaded clip that jumps by itself) cost
+  one held frame each. App runs on the cut-back take (653 frames, cuts at 175 and 350), test copy: RIFE ×2 105 s,
+  RIFE 60 fps 237 s, FSR 3 27 s (one run: 23 s), FILM on the PRISM take (cuts 124, 248) 148 s, RIFE on a 5 s sprint
+  with one real cut 22 s. At every cut the frame before it equals the shot's last frame (48-55 dB) and the next one is
+  the new shot's first (48-57 dB); frame counts, sound length and full decodes as one run.
 - Upscale targets have a 1920 or 2560 long side. Near-16:9 and near-9:16 sources get the standard sizes
   1920×1080 / 2560×1440 (or 1080×1920 / 1440×2560). The app's frame sizes are 1.75–1.83 wide, not
   exactly 1.78, so up to 2.6% is cut from the center to fit; 1632×928 loses 1.1%. Standard sizes keep
@@ -777,6 +792,15 @@ App runs 2026-11-30 (test copy; queued from the form, then re-queued with the sa
   VRAM 9.5 GB, no spill, a clean cut back to the right wide.
 Three earlier runs of the first take were cancelled by the spill rules although the GPU was healthy (85-88 s/step);
 fixed here, see HARDWARE_AND_VRAM.md "Spill rules".
+
+**Rerun** (issue #93): הרצה מחדש on a Singularity card brings back its options too: model, sampler, parts, part length,
+continuity, the per-part cuts, the advanced settings, the size (1 or 1.5 MP) and the steps. With "load files" it also
+brings back a first + last take's end images in part order, and the picture roles. The stored reference pictures are
+already the cropped and scaled ones, so the crop marks are not brought back (a second crop would cut into the crop).
+The prompt comes back as it was sent, with its layout and master lines; they are not added twice. Test copy
+2026-11-30, from the form: a PRISM + Pika cut-back take (1.5 MP, 4 x 7 s, face / face / layout) and a first + last
+take (3 x 5 s, three end images) were queued again with identical options, size, steps, seed and prompt, and
+pixel-identical pictures.
 
 **PRISM** (issue #91, model choice "PRISM" next to Pruned and Full). `PRISM_DMAD_PDMD_int8` (Singularity x 10Eros-Max merge),
 run as its author recommends: no speed or People LoRA (so no trigger word), euler/beta57, shift 12/3, 8 steps; the app

@@ -479,6 +479,9 @@ if mode == "hang":
 if mode == "fail":
     print(json.dumps({"exit_code": 1, "items": [{"state": "failed", "error": "NGX feature unavailable"}]}))
     sys.exit(1)
+if mode == "chatty":   # more than a pipe holds: a worker that does not read it would hang here
+    sys.stderr.write("progress line " * 20000)
+    sys.stderr.flush()
 src, out = args[1], args[args.index("-o") + 1]
 if args[0] == "upscale":
     width, height = args[args.index("--size") + 1].split("x")
@@ -528,10 +531,10 @@ class VisualEnhancerWorkerTests(unittest.TestCase):
         db_module.DB_PATH = self.original_db
         self.temp.cleanup()
 
-    def queue(self, operation: str, method: str, long_side: int | None = None) -> dict:
+    def queue(self, operation: str, method: str, long_side: int | None = None, cuts: list[int] | None = None) -> dict:
         clip = self.input / "post_x_source.mp4"
         make_clip(clip, 480, 272, 24, 1)
-        options = plan_post_process(probe_video(clip), operation, method, long_side)
+        options = plan_post_process(probe_video(clip), operation, method, long_side, cuts=cuts)
         now = now_iso()
         with connect() as db:
             db.execute(
@@ -566,6 +569,16 @@ class VisualEnhancerWorkerTests(unittest.TestCase):
         job = self.run_job(self.queue("interpolate", "fsr3"))
         self.assertEqual(job["status"], "completed", job["error"])
         self.assertEqual(probe_video(Path(job["output_path"]))["fps"], 48.0)
+
+    def test_fsr3_per_shot_with_a_cli_that_writes_a_lot(self):
+        # issue #43: FSR 3 runs once per shot; the chunk loop read VE through an unread pipe and hung on the first shot
+        job = self.queue("interpolate", "fsr3", cuts=[10])
+        self.assertEqual([c["count"] for c in json.loads(job["post_options_json"])["chunks"]], [10, 14])
+        with patch.dict(os.environ, {"FAKE_VE_MODE": "chatty"}):
+            job = self.run_job(job)
+        self.assertEqual(job["status"], "completed", job["error"])
+        probe = probe_video(Path(job["output_path"]))
+        self.assertEqual((probe["fps"], probe["frames"], probe["audio"]), (48.0, 48, True))
 
     def test_a_failed_run_reports_visual_enhancers_reason(self):
         with patch.dict(os.environ, {"FAKE_VE_MODE": "fail"}):

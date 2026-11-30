@@ -771,7 +771,14 @@ function App() {
   const [referenceRoles, setReferenceRoles] = useState<ReferenceRole[]>([])
   const [referenceCrops, setReferenceCrops] = useState<(ReferenceCrop | null)[]>([])
   // New pictures start as full, unmarked (issue #86)
-  useEffect(() => { setReferenceRoles(referenceImages.map(() => 'full')); setReferenceCrops(referenceImages.map(() => null)) }, [referenceImages])
+  // issue #93: a rerun hands over the job's picture roles for the pictures it reloads (crop marks stay off)
+  const pendingReferenceRoles = useRef<ReferenceRole[] | null>(null)
+  useEffect(() => {
+    const pending = pendingReferenceRoles.current
+    pendingReferenceRoles.current = null
+    setReferenceRoles(referenceImages.map((_, index) => pending && pending.length === referenceImages.length ? pending[index] : 'full'))
+    setReferenceCrops(referenceImages.map(() => null))
+  }, [referenceImages])
   const [referenceAudio, setReferenceAudio] = useState<File | null>(null)
   const [lipSyncAudio, setLipSyncAudio] = useState<File | null>(null)
   const [lipSyncAudioDuration, setLipSyncAudioDuration] = useState<number | null>(null)
@@ -1573,6 +1580,11 @@ function App() {
         fusedSlaSteps: jobEngine === 'fused_sla' ? Math.max(4, Math.min(8, job.steps)) : current.fusedSlaSteps,
         fusedWorkflow: jobEngine === 'fused_sla' && isFusedWorkflow(job.workflow_variant) ? job.workflow_variant : current.fusedWorkflow,
         skinTier: jobEngine === 'singularity' && isSkinTier(job.workflow_variant) ? job.workflow_variant : current.skinTier,
+        // Issue #93: a Singularity rerun brings back its own options (model, sampler, long-take parts, cuts), size and
+        // steps; the picture roles come back with the pictures below.
+        skinOptions: jobEngine === 'singularity' ? rerunSkinOptions(job.skin_options_json) : current.skinOptions,
+        skinMegapixels: jobEngine === 'singularity' ? (job.megapixels !== undefined && job.megapixels > 1 ? 1.5 : 1) : current.skinMegapixels,
+        skinSteps: jobEngine === 'singularity' ? Math.max(4, Math.min(16, job.steps)) : current.skinSteps,
         standardSteps: jobEngine === 'standard' ? Math.max(8, Math.min(30, job.steps)) : current.standardSteps,
         spectrumSteps: jobEngine === 'spectrum' ? Math.max(8, Math.min(30, job.steps)) : current.spectrumSteps,
         resolution: matchingResolution?.id || current.resolution,
@@ -1585,8 +1597,10 @@ function App() {
       setLipSyncAudio(null)
       setOpeningFrame(null)
       setClosingFrame(null)
+      setEndFrames([])
       if (reuseAssets) {
         const referenceImages = loadedAssets.filter(asset => asset.field.startsWith('reference_image_')).map(asset => asset.file)
+        if (jobEngine === 'singularity') pendingReferenceRoles.current = rerunReferenceRoles(job.skin_options_json)
         const referenceVideos = loadedAssets.filter(asset => asset.field.startsWith('reference_video_')).map(asset => asset.file)
         setReferenceImages(referenceImages)
         setReferenceVideos(referenceVideos)
@@ -1594,6 +1608,9 @@ function App() {
         setLipSyncAudio(files.get('audio') || null)
         setOpeningFrame(files.get('first_frame') || files.get('image') || null)
         setClosingFrame(files.get('last_frame') || null)
+        // issue #93: a first + last long take's end images, in part order
+        setEndFrames(loadedAssets.filter(asset => asset.field.startsWith('end_frame_'))
+          .sort((a, b) => Number(a.field.slice(10)) - Number(b.field.slice(10))).map(asset => asset.file))
       }
       window.scrollTo({ top: 0, behavior: 'smooth' })
       feedback.notify('success', reuseAssets ? 'Generation settings and source assets loaded into the form' : 'Generation settings loaded into the form')
@@ -2371,7 +2388,7 @@ function App() {
           <div className="setting-block resolution-block">
             <div className="setting-title"><span>רזולוציה</span><small>כפולות 32 שמתאימות ל־H3</small></div>
             <div className="aspect-grid">{aspectOptions.map(aspect => <button type="button" key={aspect} className={(ltxReference ? aspect === '16:9' : preferences.aspect === aspect) ? 'active' : ''} disabled={ltxReference && aspect !== '16:9'} onClick={() => setPreferences(current => ({ ...current, aspect }))}>{aspect}</button>)}</div>
-            {effectiveEngine !== 'ltx' && <label className="numeric-control"><span>Megapixels</span><input dir="ltr" type="number" min="0.1" max="2" step="0.01" value={preferences.megapixels} onChange={event => setPreferences(current => ({ ...current, megapixels: Math.max(0.1, Math.min(2, Number(event.target.value) || 0.1)) }))} /><small>׳׳×׳¨׳•׳× 0.1–2.0 · H3 מעגל לכפולות 32</small></label>}
+            {effectiveEngine !== 'ltx' && <label className="numeric-control"><span>Megapixels</span><input dir="ltr" type="number" min="0.1" max="2" step="0.01" value={preferences.megapixels} onChange={event => setPreferences(current => ({ ...current, megapixels: Math.max(0.1, Math.min(2, Number(event.target.value) || 0.1)) }))} /><small>טווח 0.1–2.0 · H3 מעגל לכפולות 32</small></label>}
             <div className="calculated-resolution">{calculatedResolution.id} · {(calculatedResolution.width * calculatedResolution.height / 1_000_000).toFixed(2)} MP בפועל</div>
             <div className="seed-control">
               <label className="seed-checkbox"><input type="checkbox" checked={seedEnabled} onChange={event => setSeedEnabled(event.target.checked)} /><span>הזנת Seed ידנית</span><small>כבוי = אקראי</small></label>
@@ -2549,6 +2566,28 @@ function jobInputsLabel(assets: JobSourceAsset[] | undefined): string {
   return parts.length ? parts.join(' + ') : 'text only'
 }
 
+// Issue #43: "3 shots · cuts at 7.3 s, 14.6 s": each shot was smoothed on its own (no ghost frame at a cut).
+function postCutsLabel(options: PostOptions): string {
+  const cuts = options.cuts || []
+  const at = cuts.map(frame => `${(frame / (options.source_fps || 24)).toFixed(1)} s`).join(', ')
+  return `${cuts.length + 1} shots · ${cuts.length === 1 ? 'cut' : 'cuts'} at ${at}`
+}
+
+// Issue #93: the stored Singularity options for a rerun, over the defaults. Picture roles and crops live in their
+// own form state and come back with the pictures (rerunReferenceRoles).
+function rerunSkinOptions(json: string | null | undefined): SkinOptions {
+  let stored: Partial<SkinOptions> = {}
+  try { stored = JSON.parse(json || '{}') || {} } catch { stored = {} }
+  const { ref_roles: _roles, ref_crops: _crops, ...rest } = stored
+  return { ...SKIN_OPTION_DEFAULTS, ...rest }
+}
+
+// Issue #93: the job's picture roles, for the pictures a rerun reloads. Crop marks are not brought back: the stored
+// pictures are already the cropped ones, and a second crop would cut into the crop.
+function rerunReferenceRoles(json: string | null | undefined): ReferenceRole[] | null {
+  try { const roles = JSON.parse(json || '{}')?.ref_roles; return Array.isArray(roles) && roles.length ? roles : null } catch { return null }
+}
+
 function skinIsBase(job: { skin_options_json?: string | null }): boolean {
   try { return JSON.parse(job.skin_options_json || '{}')?.model === 'base' } catch { return false }
 }
@@ -2648,7 +2687,7 @@ function JobCard({ job, assignment, csrf, index, total, selectedOrder, onSelect,
       <div className="prompt-actions"><button type="button" onClick={() => setPromptExpanded(current => !current)}>{promptExpanded ? 'הסתר פרומפט' : 'הצג פרומפט מלא'}</button><button type="button" onClick={() => { void copyPrompt() }}><Copy size={14} /> {promptCopied ? 'הועתק' : 'העתק'}</button></div>
       {swap ? <div className="job-config" dir="ltr">{swap.tags.map(tag => <span key={tag}>{tag}</span>)}{swap.size && <span>{swap.size}</span>}<span className="job-seed">Seed {job.seed}</span></div>
       : engine === 'post' && job.mode === 'edit' ? <div className="job-config"><span>{modeLabel(job.mode)}</span><span dir="ltr">{job.post_options?.task_label}</span><span dir="ltr">{width}×{height}</span>{job.post_options && <span dir="ltr">{job.post_options.frames} frames · {job.post_options.seconds} s</span>}{job.post_options?.pad_frames ? <span>{job.post_options.pad_frames} פריימים אחרונים הוחזקו</span> : null}<span dir="ltr">Ref2VA · DMAD 4-step</span>{job.seed && <span className="job-seed" dir="ltr">Seed {job.seed}</span>}</div>
-      : engine === 'post' ? <div className="job-config"><span>{modeLabel(job.mode)}</span><span dir="ltr">{POST_METHOD_LABELS[job.workflow_variant || ''] || job.workflow_variant}</span>{job.post_options && <span dir="ltr">{job.post_options.source_width}×{job.post_options.source_height} → {width}×{height}</span>}{job.post_options && <span dir="ltr">{job.post_options.source_fps} → {job.post_options.fps} fps</span>}{job.post_options && <span dir="ltr">{job.post_options.frames} frames</span>}{job.post_options?.detail_label && <span dir="ltr">{job.post_options.detail_label}</span>}{job.post_options?.trimmed_frames ? <span>{job.post_options.trimmed_frames} פריימים נחתכו בסוף</span> : null}</div>
+      : engine === 'post' ? <div className="job-config"><span>{modeLabel(job.mode)}</span><span dir="ltr">{POST_METHOD_LABELS[job.workflow_variant || ''] || job.workflow_variant}</span>{job.post_options && <span dir="ltr">{job.post_options.source_width}×{job.post_options.source_height} → {width}×{height}</span>}{job.post_options && <span dir="ltr">{job.post_options.source_fps} → {job.post_options.fps} fps</span>}{job.post_options && <span dir="ltr">{job.post_options.frames} frames</span>}{job.post_options?.detail_label && <span dir="ltr">{job.post_options.detail_label}</span>}{job.post_options?.trimmed_frames ? <span>{job.post_options.trimmed_frames} פריימים נחתכו בסוף</span> : null}{job.post_options?.cuts?.length ? <span dir="ltr">{postCutsLabel(job.post_options)}</span> : null}</div>
       : <div className="job-config">{engine !== 'singularity' && engine !== 'pika' && <span>{engine === 'ltx' && job.ltx_reference_model ? `LTX ${job.ltx_reference_model} · רפרנס` : engineLabel(engine)}</span>}{engine === 'ltx' && job.ltx_recipe === 'official' && <span className="job-loras" dir="ltr">Official ComfyUI template ({job.mode === 'frames' ? 'video_ltx2_5_flf2v' : 'video_ltx2_5_i2v'})</span>}{engine === 'ltx' && Boolean(job.ltx_sharp_decode) && <span>פענוח חד</span>}{engine === 'ltx' && Boolean(job.ltx_calm_sampler) && <span>סמפלר רגוע</span>}{engine === 'fused_sla' && <span>{fusedWorkflowLabel(job.workflow_variant)}</span>}{engine === 'pika' && pikaSetupParts(job).map(part => <span key={part} className="job-setup" dir="ltr">{part}</span>)}{engine === 'singularity' && <span className="job-setup job-tier" dir="ltr">{skinJobTag(job)}</span>}{engine === 'singularity' && skinSetupParts(job).map(part => <span key={part} className="job-setup" dir="ltr">{part}</span>)}{(engine === 'singularity' || engine === 'pika' || engine === 'ltx' || engine === 'omni') && <span className="job-inputs" dir="ltr">{job.mode} · {jobInputsLabel(job.source_assets)}</span>}{engine === 'turbo' && <span>{(job.turbo_profile || 'v1').toUpperCase()}</span>}{job.attention_mode && job.attention_mode !== 'standard' && <span dir="ltr">{attentionLabel(job.attention_mode)}</span>}<span>{engine === 'ltx' ? 'Gemma 12B' : encoderLabel(job.encoder || 'native')}</span>{engine !== 'singularity' && <span>{steps} סטפים</span>}<span>{width}×{height}</span>{megapixels !== undefined && <span>{megapixels.toFixed(2)} MP</span>}{job.seed && <span className="job-seed" dir="ltr">Seed {job.seed}</span>}{job.no_limits && <span dir="ltr">No limits</span>}</div>}
       {active && <div className="progress-shell">
         <div className={`progress ${hasStepProgress ? 'determinate' : 'indeterminate'}`} role="progressbar"

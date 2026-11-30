@@ -60,7 +60,7 @@ from .media import extract_last_frame
 from .reference_prep import add_layout_sentence, add_sentence, master_sentence, prepare_reference
 from .post_process import (H3_DETAIL, UPLOAD_MAX_BYTES, UPLOAD_TYPES, VISUAL_ENHANCER_METHODS, aspect_label,
                            h3_detail_input_command, plan_h3_detail, plan_post_process, post_title, prepare_upload,
-                           probe_video)
+                           note_cut_check, probe_video, smoothing_cuts)
 from .security import COOKIE, new_token, require_csrf
 from .video_edit import edit_input_command, plan_edit
 from .agents import agent_health, model_catalog, process_manager
@@ -3365,7 +3365,9 @@ async def post_process_job(request: Request, job_id: str, body: PostProcessBody)
         return await _queue_h3_detail_job(source, Path(source_path), body.detail, body.prompt)
     try:
         probe = await asyncio.to_thread(probe_video, Path(source_path))
-        options = plan_post_process(probe, body.operation, body.method, body.long_side, body.fps_target)
+        cuts = await asyncio.to_thread(smoothing_cuts, Path(source_path), body.operation, body.method)  # issue #43
+        options = note_cut_check(plan_post_process(probe, body.operation, body.method, body.long_side,
+                                                   body.fps_target, cuts), cuts)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     new_id = uuid.uuid4().hex
@@ -3836,7 +3838,8 @@ async def post_process_upload(request: Request, video: UploadFile = File(...), o
                     raise ValueError("The video could not be prepared for H3 detail")
             else:
                 probe = await asyncio.to_thread(prepare_upload, raw, INPUT / input_name)
-                options = plan_post_process(probe, operation, method, long_side, fps_target)
+                cuts = await asyncio.to_thread(smoothing_cuts, INPUT / input_name, operation, method)   # issue #43
+                options = note_cut_check(plan_post_process(probe, operation, method, long_side, fps_target, cuts), cuts)
         except ValueError as exc:
             (INPUT / input_name).unlink(missing_ok=True)
             raise HTTPException(400, str(exc)) from exc
