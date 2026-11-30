@@ -16,7 +16,7 @@ type Engine = 'turbo' | 'standard' | 'spectrum' | 'fused_sla' | 'ltx' | 'singula
 type LtxRecipe = 'app' | 'official'
 type PikaSpeed = 'direct' | 'turbo4'
 type SkinTier = 'skin_god' | 'skin_balanced' | 'skin_max' | 'skin_app'
-type SkinMegapixels = 1 | 1.5
+type SkinMegapixels = 0.8 | 1 | 1.5   // 0.8: 15 s long-take parts only (issue #95)
 type OmniMegapixels = 0.6 | 1 | 1.5
 type LongTakeContinuity = 'visual' | 'hard'
 type SkinOptions = { model: 'pruned' | 'full' | 'base' | 'prism'; speed_lora: 'tier' | 'ema600' | 'ref8' | 'ref_v01' | 'pika' | 'none'; flow?: 't8' | 'pika'; ref_size?: 'max' | 'match'; speed_strength: number; people_strength: number; shift_video: number; shift_audio: number; scheduler: 'beta' | 'beta57' | 'native_flow'; tail_steps: number; parts?: LongTakeParts; continuity?: LongTakeContinuity; part_seconds?: LongTakePartSeconds; ref_roles?: ReferenceRole[]; ref_crops?: (ReferenceCrop | null)[]; part_cuts?: PartCut[] }
@@ -28,7 +28,7 @@ type ReferenceCrop = [number, number, number, number]
 // Singularity long take (issue #65): continuous parts through Context-Loop; 1 = one normal pass. Issue #84: up to 9
 // parts (more than 3 run as batches of 3 inside the job) of 5, 7 or 10 s (7 and 10 s get the memory nodes).
 type LongTakeParts = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
-type LongTakePartSeconds = 5 | 7 | 10
+type LongTakePartSeconds = 5 | 7 | 10 | 15
 type LtxQuality = 'balanced' | 'high'
 type LtxReferenceModel = '2.5' | '2.3'
 type FusedWorkflow = 'direct' | 'i2v_fl2v' | 'ref2va' | 'ref2va_multiref' | 'derope' | 'dyrope'
@@ -1175,7 +1175,7 @@ function App() {
   // delivers (part 1 + each later part's new frames), shorter than parts x length. (Singularity has no engine fallback.)
   const lipSyncLongTakeParts = mode === 'lip_sync' && preferences.engine === 'singularity' && preferences.skinTier !== 'skin_app' ? (preferences.skinOptions.parts ?? 1) : 1
   const lipSyncWindow = lipSyncLongTakeParts > 1
-    ? longTakeDeliveredSeconds(lipSyncLongTakeParts, preferences.skinOptions.continuity ?? 'visual', preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS, preferences.skinOptions.part_cuts ?? [])
+    ? longTakeDeliveredSeconds(lipSyncLongTakeParts, preferences.skinOptions.part_seconds === 15 ? 'hard' : preferences.skinOptions.continuity ?? 'visual', preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS, preferences.skinOptions.part_cuts ?? [])
     : duration
   const maxAudioStart = lipSyncAudioDuration
     ? lipSyncAudioDuration > lipSyncWindow + 0.08
@@ -1257,10 +1257,14 @@ function App() {
   const longTakeAllowed = effectiveEngine === 'singularity' && LONG_TAKE_MODES.includes(mode) && effectiveSkinTier !== 'skin_app'
   const longTakeParts: LongTakeParts = longTakeAllowed ? (preferences.skinOptions.parts ?? 1) : 1
   const longTakePartSeconds: LongTakePartSeconds = preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS
+  // Issue #95: a long take of 15 s parts runs at 0.8 MP with Hard picture (the lab run); 0.8 MP is for nothing else.
+  const longTake15 = longTakeParts > 1 && longTakePartSeconds === 15
+  const skinMegapixels: SkinMegapixels = longTake15 ? 0.8 : preferences.skinMegapixels === 0.8 ? 1 : preferences.skinMegapixels
+  const longTakeContinuity: LongTakeContinuity = longTake15 ? 'hard' : preferences.skinOptions.continuity ?? 'visual'
   const referenceRolesUsed = mode === 'reference' && effectiveEngine === 'singularity' && referenceImages.length > 0 && (referenceRoles.some(role => role !== 'full') || referenceCrops.some(Boolean))
   const longTakeCuts: PartCut[] = Array.from({ length: longTakeParts }, (_, index) => index === 0 ? 'continue' : (preferences.skinOptions.part_cuts?.[index] ?? 'continue'))
   const longTakeCutsUsed = longTakeParts > 1 && longTakeCuts.some(cut => cut !== 'continue')
-  const effectiveSkinOptions: SkinOptions = { ...preferences.skinOptions, flow: skinPikaFlow ? 'pika' : 't8', parts: longTakeParts, part_seconds: longTakePartSeconds, part_cuts: longTakeCutsUsed ? longTakeCuts : [],
+  const effectiveSkinOptions: SkinOptions = { ...preferences.skinOptions, flow: skinPikaFlow ? 'pika' : 't8', parts: longTakeParts, part_seconds: longTakePartSeconds, continuity: longTakeContinuity, part_cuts: longTakeCutsUsed ? longTakeCuts : [],
     ref_roles: referenceRolesUsed ? referenceImages.map((_, index) => referenceRoles[index] ?? 'full') : [], ref_crops: referenceRolesUsed ? referenceImages.map((_, index) => referenceCrops[index] ?? null) : [] }
   const omniMegapixels: OmniMegapixels = preferences.omniMegapixels
   const fusedWorkflowHasFixedSteps = effectiveFusedWorkflow === 'i2v_fl2v' || effectiveFusedWorkflow === 'derope' || effectiveFusedWorkflow === 'dyrope'
@@ -1307,7 +1311,7 @@ function App() {
     : effectiveEngine === 'pika'
     ? { id: `${SKIN_SIZES[1.5][skinAspect][0]}x${SKIN_SIZES[1.5][skinAspect][1]}`, width: SKIN_SIZES[1.5][skinAspect][0], height: SKIN_SIZES[1.5][skinAspect][1] }
     : effectiveEngine === 'singularity'
-    ? { id: `${SKIN_SIZES[preferences.skinMegapixels][skinAspect][0]}x${SKIN_SIZES[preferences.skinMegapixels][skinAspect][1]}`, width: SKIN_SIZES[preferences.skinMegapixels][skinAspect][0], height: SKIN_SIZES[preferences.skinMegapixels][skinAspect][1] }
+    ? { id: `${SKIN_SIZES[skinMegapixels][skinAspect][0]}x${SKIN_SIZES[skinMegapixels][skinAspect][1]}`, width: SKIN_SIZES[skinMegapixels][skinAspect][0], height: SKIN_SIZES[skinMegapixels][skinAspect][1] }
     : dimensionsFor(preferences.aspect, preferences.megapixels)
   const requestedFrames = Math.max(5, Math.round(duration * 24))
   const h3Frames = requestedFrames + (5 - requestedFrames % 17) % 17
@@ -1831,7 +1835,7 @@ function App() {
     if (pikaTurbo && duration > PIKA_TURBO_MAX_SECONDS) return setMainError('generation', `Pika Turbo נבדק עד ${PIKA_TURBO_MAX_SECONDS} שניות`)
     if (effectiveEngine === 'singularity' && longTakeParts > 1) {
       if (duration !== longTakeParts * longTakePartSeconds) return setMainError('generation', `טייק ארוך של ${longTakeParts} חלקים של ${longTakePartSeconds} שנ׳ הוא ${longTakeParts * longTakePartSeconds} שניות`)
-      if (longTakePartSeconds === 10 && preferences.skinMegapixels > 1) return setMainError('generation', 'חלקים של 10 שנ׳ רק ב־1 MP; ב־1.5 MP בחרו חלקים של 7 שנ׳')
+      if (longTakePartSeconds === 10 && skinMegapixels > 1) return setMainError('generation', 'חלקים של 10 שנ׳ רק ב־1 MP; ב־1.5 MP בחרו חלקים של 7 שנ׳')
       if (mode === 'frames' && longTakeParts > LONG_TAKE_END_FRAMES_MAX) return setMainError('generation', `טייק ארוך בפריים פותח + סוגר: עד ${LONG_TAKE_END_FRAMES_MAX} חלקים`)
       if (mode === 'frames' && endFrames.length !== longTakeParts) return setMainError('generation', `טייק ארוך בפריים פותח + סוגר: צריך תמונת סיום לכל חלק (${longTakeParts}), לפי הסדר (נבחרו ${endFrames.length})`)
       if (mode === 'lip_sync' && lipSyncAudioDuration && lipSyncAudioDuration - audioTrimStart < lipSyncWindow - 0.1) return setMainError('generation', `טייק ארוך בדיבוב צריך ${lipSyncWindow.toFixed(1)} שנ׳ של אודיו מנקודת ההתחלה`)
@@ -1861,7 +1865,7 @@ function App() {
       if (effectiveEngine === 'pika') { form.set('aspect_ratio', skinAspect); form.set('megapixels', '1.5') }
       if (effectiveEngine === 'omni') { form.set('aspect_ratio', skinAspect); form.set('megapixels', String(omniMegapixels)) }
       if (ltxReference) { form.set('ltx_reference_model', effectiveLtxReferenceModel); form.set('aspect_ratio', '16:9') }
-      if (effectiveEngine === 'singularity') { form.set('aspect_ratio', skinAspect); form.set('megapixels', String(preferences.skinMegapixels)); form.set('skin_options', JSON.stringify(effectiveSkinOptions)) }
+      if (effectiveEngine === 'singularity') { form.set('aspect_ratio', skinAspect); form.set('megapixels', String(skinMegapixels)); form.set('skin_options', JSON.stringify(effectiveSkinOptions)) }
       if (ltxVideoOptions) { form.set('ltx_sharp_decode', String(preferences.ltxSharpDecode)); form.set('ltx_calm_sampler', String(preferences.ltxCalmSampler)) }
       if (mode === 'frames') {
         form.set('first_frame', openingFrame!)
@@ -2151,7 +2155,7 @@ function App() {
           {effectiveEngine !== 'ltx' && <AudioDropzone file={referenceAudio} onChange={setReferenceAudio} disabled={isRecording} />}
         </div>
         {effectiveEngine === 'singularity' && referenceImages.length > 0 && <ReferenceRolesPanel files={referenceImages} roles={referenceRoles} crops={referenceCrops} onRoles={setReferenceRoles} onCrops={setReferenceCrops}
-          outputArea={SKIN_SIZES[preferences.skinMegapixels][skinAspect][0] * SKIN_SIZES[preferences.skinMegapixels][skinAspect][1]} refSize={preferences.skinOptions.ref_size ?? 'max'} longTake={longTakeParts > 1} />}
+          outputArea={SKIN_SIZES[skinMegapixels][skinAspect][0] * SKIN_SIZES[skinMegapixels][skinAspect][1]} refSize={preferences.skinOptions.ref_size ?? 'max'} longTake={longTakeParts > 1} />}
         {effectiveEngine !== 'ltx' && <div className="recording-controls reference-recording-controls">
           {!isRecording ? <button type="button" className="record-button" onClick={() => { void startRecording('reference') }} disabled={sending}>
             <Mic size={17} /><span>הקלט אודיו לרפרנס</span><small>מיקרופון · עד 60 שניות</small>
@@ -2225,19 +2229,23 @@ function App() {
               </div>
               <div className="setting-title turbo-profile-title"><span>גודל</span><small>9:16 או 16:9</small></div>
               <div className="turbo-profile-toggle">
-                {([1, 1.5] as SkinMegapixels[]).map(value => <button key={value} type="button" className={preferences.skinMegapixels === value ? 'active' : ''} aria-pressed={preferences.skinMegapixels === value} onClick={() => { setPreferences(current => ({ ...current, skinMegapixels: value, skinOptions: value > 1 && current.skinOptions.part_seconds === 10 ? { ...current.skinOptions, part_seconds: 7 } : current.skinOptions })); if (value > 1 && longTakePartSeconds === 10 && longTakeParts > 1) setDuration(longTakeParts * 7) }}><strong dir="ltr">{value.toFixed(1)} MP · {SKIN_SIZES[value][skinAspect].join('×')}</strong><small>{value === 1 ? 'נבדק · ≈5.5–8 דק׳' : 'בבדיקה · עור חד יותר, איטי יותר'}</small></button>)}
+                {((longTake15 ? [0.8] : [1, 1.5]) as SkinMegapixels[]).map(value => <button key={value} type="button" disabled={value === 0.8} className={skinMegapixels === value ? 'active' : ''} aria-pressed={skinMegapixels === value} onClick={() => { setPreferences(current => ({ ...current, skinMegapixels: value, skinOptions: value > 1 && current.skinOptions.part_seconds === 10 ? { ...current.skinOptions, part_seconds: 7 } : current.skinOptions })); if (value > 1 && longTakePartSeconds === 10 && longTakeParts > 1) setDuration(longTakeParts * 7) }}><strong dir="ltr">{value.toFixed(1)} MP · {SKIN_SIZES[value][skinAspect].join('×')}</strong><small>{value === 0.8 ? 'רק לחלקים של 15 שנ׳ (נבחר אוטומטית)' : value === 1 ? 'נבדק · ≈5.5–8 דק׳' : 'בבדיקה · עור חד יותר, איטי יותר'}</small></button>)}
               </div>
               {longTakeAllowed && <>
                 <div className="setting-title turbo-profile-title"><span>טייק ארוך</span><small>Context-Loop · חלקים רציפים</small></div>
                 <div className="turbo-profile-toggle long-take-parts">
-                  {([1, 2, 3, 4, 5, 6, 7, 8, 9] as LongTakeParts[]).map(parts => <button key={parts} type="button" disabled={mode === 'frames' && parts > LONG_TAKE_END_FRAMES_MAX} className={longTakeParts === parts ? 'active' : ''} aria-pressed={longTakeParts === parts} onClick={() => { setSkinOption('parts', parts); setDuration(parts > 1 ? parts * longTakePartSeconds : Math.min(duration, SKIN_DURATION[1])) }}><strong dir="ltr">{parts === 1 ? 'Off' : `${parts} parts`}</strong><small dir="ltr">{parts === 1 ? '2–7 s' : `${parts * longTakePartSeconds} s`}</small></button>)}
+                  {([1, 2, 3, 4, 5, 6, 7, 8, 9] as LongTakeParts[]).map(parts => <button key={parts} type="button" disabled={(mode === 'frames' && parts > LONG_TAKE_END_FRAMES_MAX) || (longTakePartSeconds === 15 && parts > LONG_TAKE_15S_MAX_PARTS)} className={longTakeParts === parts ? 'active' : ''} aria-pressed={longTakeParts === parts} onClick={() => { setSkinOption('parts', parts); setDuration(parts > 1 ? parts * longTakePartSeconds : Math.min(duration, SKIN_DURATION[1])) }}><strong dir="ltr">{parts === 1 ? 'Off' : `${parts} parts`}</strong><small dir="ltr">{parts === 1 ? '2–7 s' : `${parts * longTakePartSeconds} s`}</small></button>)}
                 </div>
                 {longTakeParts > 1 && <>
-                  <div className="setting-title turbo-profile-title"><span>אורך כל חלק</span><small>7 ו־10 שנ׳ עם Memory nodes אוטומטית</small></div>
+                  <div className="setting-title turbo-profile-title"><span>אורך כל חלק</span><small>7, 10 ו־15 שנ׳ עם Memory nodes אוטומטית</small></div>
                   <div className="turbo-profile-toggle long-take-seconds">
-                    {([5, 7, 10] as LongTakePartSeconds[]).map(value => <button key={value} type="button" disabled={value === 10 && preferences.skinMegapixels > 1} className={longTakePartSeconds === value ? 'active' : ''} aria-pressed={longTakePartSeconds === value} onClick={() => { setSkinOption('part_seconds', value); setDuration(longTakeParts * value) }}><strong dir="ltr">{value} s</strong><small>{value === 5 ? 'ברירת מחדל · נבדק' : value === 7 ? 'נבדק ב־1.5 MP · 9 חלקים' : 'רק 1 MP · נבדק עד 60 שנ׳'}</small></button>)}
+                    {([5, 7, 10, 15] as LongTakePartSeconds[]).map(value => <button key={value} type="button" disabled={value === 10 && skinMegapixels > 1} className={longTakePartSeconds === value ? 'active' : ''} aria-pressed={longTakePartSeconds === value} onClick={() => {
+                      const parts = value === 15 ? Math.min(longTakeParts, LONG_TAKE_15S_MAX_PARTS) as LongTakeParts : longTakeParts
+                      setPreferences(current => ({ ...current, skinOptions: { ...current.skinOptions, part_seconds: value, parts } }))
+                      setDuration(parts * value) }}><strong dir="ltr">{value} s</strong><small>{value === 5 ? 'ברירת מחדל · נבדק' : value === 7 ? 'נבדק ב־1.5 MP · 9 חלקים' : value === 10 ? 'רק 1 MP · נבדק עד 60 שנ׳' : 'רק 0.8 MP · Hard picture · עד 6 חלקים'}</small></button>)}
                   </div>
-                  {longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) !== null && <p className="setting-note long-take-estimate">זמן משוער: <b dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) as number)}</b> · {longTakeParts} חלקים × <span dir="ltr">≈{Math.round((LONG_TAKE_PART_MINUTES[longTakePartSeconds][preferences.skinMegapixels > 1 ? '1.5' : '1'] ?? 0) * (LONG_TAKE_ATTENTION_FACTOR[effectiveAttention] ?? 1) * 10) / 10} min</span> לחלק, לפי הריצות שנמדדו (God, תמונות קטנות; int8 הכי מהיר, Sage ≈×1.16, רגיל ≈×1.8). תמונות מלאות, רמות אחרות או זליגה — יותר.</p>}
+                  {longTake15 && <p className="setting-note">חלקים של 15 שנ׳ (issue #95): רצים ב־0.8 MP <span dir="ltr">({SKIN_SIZES[0.8][skinAspect].join('×')})</span> עם Hard picture, 2 חלקים בכל באץ׳. במעבדה: 2 × 15 שנ׳ = 28.5 שנ׳ ב־32 דק׳, בלי זליגה (ב־1 MP זלג). חשוב: תמונות פנים צריכות להיות מצולמות בתוך הסצנה (קלוז־אפ במקום עצמו) ולא פורטרט סטודיו — בניסיון הראשון חלק 2 קפץ ל־4.7 שנ׳ לפורטרט על רקע אפור. עם תמונת מיקום, היא נשלחת גדולה יותר (≈0.5 MP), ובכל חלק נוספת שורה שתמונות הפנים הן רק לפנים.</p>}
+                  {longTakeMinutes(longTakeParts, longTakePartSeconds, skinMegapixels, effectiveAttention) !== null && <p className="setting-note long-take-estimate">זמן משוער: <b dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, skinMegapixels, effectiveAttention) as number)}</b> · {longTakeParts} חלקים × <span dir="ltr">≈{Math.round((LONG_TAKE_PART_MINUTES[longTakePartSeconds][sizeKey(skinMegapixels)] ?? 0) * (LONG_TAKE_ATTENTION_FACTOR[effectiveAttention] ?? 1) * 10) / 10} min</span> לחלק, לפי הריצות שנמדדו (God, תמונות קטנות; int8 הכי מהיר, Sage ≈×1.16, רגיל ≈×1.8). תמונות מלאות, רמות אחרות או זליגה — יותר.</p>}
                   <div className="setting-title turbo-profile-title"><span>איך כל חלק מתחיל</span><small>המשך · חיתוך לקלוז־אפ · חזרה לרחב</small></div>
                   <div className="part-cuts">{longTakeCuts.slice(1).map((cut, offset) => {
                     const index = offset + 1
@@ -2250,9 +2258,9 @@ function App() {
                   {longTakeCutsUsed && <p className="setting-note">חיתוך: החלק לא ממשיך פריימים מהקודם (קלוז־אפ או זווית אחרת). חזרה לרחב: הגשר לוקח את הפריים האחרון של החלק הרחב האחרון (master frame) ומוסיף אותו כתמונת רפרנס קטנה, כך שהחדר, המקומות, האור והבגדים חוזרים כמו שהיו; בפרומפטים נוספת שורה שמזכירה אותה. עבודה אחת: לפני כל חזרה לרחב מתחיל באץ׳ חדש. במעבדה (wide → קלוז־אפ → חזרה → המשך, 7 שנ׳, 1632×928): 27 דק׳, בלי זליגה, הסצנה הנכונה בחזרה.</p>}
                   <div className="setting-title turbo-profile-title"><span>המשכיות בין החלקים</span><small>איך כל חלק ממשיך את הקודם</small></div>
                   <div className="turbo-profile-toggle">
-                    {(['visual', 'hard'] as LongTakeContinuity[]).map(value => <button key={value} type="button" className={(preferences.skinOptions.continuity ?? 'visual') === value ? 'active' : ''} aria-pressed={(preferences.skinOptions.continuity ?? 'visual') === value} onClick={() => setSkinOption('continuity', value)}><strong dir="ltr">{value === 'visual' ? 'Visual continuity' : 'Hard picture'}</strong><small>{value === 'visual' ? 'ברירת מחדל · 22 פריימים מנחים · תנועה חופשית' : '39 פריימים נעולים · מעבר יציב יותר בסצנות כבדות · פחות תנועה'}</small></button>)}
+                    {(['visual', 'hard'] as LongTakeContinuity[]).map(value => <button key={value} type="button" disabled={longTake15 && value === 'visual'} className={longTakeContinuity === value ? 'active' : ''} aria-pressed={longTakeContinuity === value} onClick={() => setSkinOption('continuity', value)}><strong dir="ltr">{value === 'visual' ? 'Visual continuity' : 'Hard picture'}</strong><small>{value === 'visual' ? 'ברירת מחדל · 22 פריימים מנחים · תנועה חופשית' : '39 פריימים נעולים · מעבר יציב יותר בסצנות כבדות · פחות תנועה'}</small></button>)}
                   </div>
-                  <p className="setting-note">כתבו {longTakeParts} פרומפטים מלאים בתיבה אחת, אחד לכל חלק, מופרדים בשורה שיש בה רק <span dir="ltr">---</span>. כל חלק ממשיך מסוף הקודם: {(preferences.skinOptions.continuity ?? 'visual') === 'hard' ? '39 הפריימים האחרונים של תמונה וסאונד נעולים בדיוק (Hard picture), כדי שהמעבר לא יקפוץ בחדות או בבהירות; התנועה אחרי המעבר מעט מאופקת יותר.' : '22 הפריימים האחרונים של תמונה וסאונד מנחים אותו (Visual continuity), והתנועה חופשית. אם המעבר קופץ בסצנה כבדה, נסו Hard picture.'} {longTakeParts > 3 ? ` יותר מ־3 חלקים רצים בבאצ׳ים של 3 באותה עבודה: כל באץ׳ ממשיך מהחלקים השמורים, והטייק המלא נשמר בסוף.` : ''} {mode === 'reference' ? 'נבדק במעבדה עם God · int8: חלקים של 5 שנ׳, 7 שנ׳ ב־1.5 MP ו־10 שנ׳ ב־1 MP; שאר הרמות לא נבדקו.' : mode === 'frames' ? 'פריים פותח לחלק 1 ותמונת סיום לכל חלק (עד 8 חלקים). נבדק ב־1 MP עם God: 2 × 5 שנ׳ (מעבדה) ו־3 × 7 שנ׳ (כל חלק נחת על תמונת הסיום שלו).' : mode === 'lip_sync' ? `כל חלק מקבל את החלון שלו מהאודיו, והסרטון הסופי שומר את האודיו שלכם. האודיו צריך ${lipSyncWindow.toFixed(1)} שנ׳ (אורך הטייק בפועל, קצר מ־חלקים × אורך כי חלקים חופפים). בלי פריים פותח/סוגר. נבדק: 2 × 5 ו־4 × 5 שנ׳ ב־1 MP, God · int8.` : mode === 'opening' ? 'התמונה פותחת רק את חלק 1; שאר החלקים ממשיכים ממנו. נבדק: 2 × 5 שנ׳ ב־1 MP (מעבדה); אותו חיבור רץ ב־3 × 7 שנ׳ של פותח + סוגר.' : 'נבדק: 2 × 5 שנ׳ ב־1 MP, God · int8 (מעבדה).'}</p>
+                  <p className="setting-note">כתבו {longTakeParts} פרומפטים מלאים בתיבה אחת, אחד לכל חלק, מופרדים בשורה שיש בה רק <span dir="ltr">---</span>. כל חלק ממשיך מסוף הקודם: {longTakeContinuity === 'hard' ? '39 הפריימים האחרונים של תמונה וסאונד נעולים בדיוק (Hard picture), כדי שהמעבר לא יקפוץ בחדות או בבהירות; התנועה אחרי המעבר מעט מאופקת יותר.' : '22 הפריימים האחרונים של תמונה וסאונד מנחים אותו (Visual continuity), והתנועה חופשית. אם המעבר קופץ בסצנה כבדה, נסו Hard picture.'} {longTakeParts > (longTake15 ? 2 : 3) ? ` יותר מ־${longTake15 ? 2 : 3} חלקים רצים בבאצ׳ים של ${longTake15 ? 2 : 3} באותה עבודה: כל באץ׳ ממשיך מהחלקים השמורים, והטייק המלא נשמר בסוף.` : ''} {mode === 'reference' ? 'נבדק במעבדה עם God · int8: חלקים של 5 שנ׳, 7 שנ׳ ב־1.5 MP ו־10 שנ׳ ב־1 MP; שאר הרמות לא נבדקו.' : mode === 'frames' ? 'פריים פותח לחלק 1 ותמונת סיום לכל חלק (עד 8 חלקים). נבדק ב־1 MP עם God: 2 × 5 שנ׳ (מעבדה) ו־3 × 7 שנ׳ (כל חלק נחת על תמונת הסיום שלו).' : mode === 'lip_sync' ? `כל חלק מקבל את החלון שלו מהאודיו, והסרטון הסופי שומר את האודיו שלכם. האודיו צריך ${lipSyncWindow.toFixed(1)} שנ׳ (אורך הטייק בפועל, קצר מ־חלקים × אורך כי חלקים חופפים). בלי פריים פותח/סוגר. נבדק: 2 × 5 ו־4 × 5 שנ׳ ב־1 MP, God · int8.` : mode === 'opening' ? 'התמונה פותחת רק את חלק 1; שאר החלקים ממשיכים ממנו. נבדק: 2 × 5 שנ׳ ב־1 MP (מעבדה); אותו חיבור רץ ב־3 × 7 שנ׳ של פותח + סוגר.' : 'נבדק: 2 × 5 שנ׳ ב־1 MP, God · int8 (מעבדה).'}</p>
                 </>}
               </>}
               <details className="skin-advanced">
@@ -2483,7 +2491,7 @@ function App() {
           <span>{encoderLabel(effectiveEncoder)}</span>
           <span>{generationSteps} סטפים</span>
           <span>{calculatedResolution.id}</span><span>{effectiveEngine === 'singularity' && longTakeParts > 1 ? `${longTakeParts} × ${LONG_TAKE_PART_FRAMES[longTakePartSeconds]} frames` : `${h3Frames} frames`}</span>
-          {effectiveEngine === 'singularity' && longTakeParts > 1 && longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) !== null && <span dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) as number)}</span>}
+          {effectiveEngine === 'singularity' && longTakeParts > 1 && longTakeMinutes(longTakeParts, longTakePartSeconds, skinMegapixels, effectiveAttention) !== null && <span dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, skinMegapixels, effectiveAttention) as number)}</span>}
           <span>{duration} שנ׳</span>
           {batch && <span>{paragraphCount} משימות</span>}
         </div>
@@ -2851,6 +2859,7 @@ const PIKA_TURBO_MAX_SECONDS = 5
 const LTX_RECIPE_MODES: string[] = ['opening', 'frames']
 const SKIN_TIERS: SkinTier[] = ['skin_god', 'skin_balanced', 'skin_max', 'skin_app']
 const SKIN_SIZES: Record<SkinMegapixels, Record<'9:16' | '16:9', [number, number]>> = {
+  0.8: { '9:16': [672, 1184], '16:9': [1184, 672] },
   1: { '9:16': [768, 1344], '16:9': [1344, 768] },
   1.5: { '9:16': [928, 1632], '16:9': [1632, 928] },
 }
@@ -2860,8 +2869,8 @@ const LONG_TAKE_PART_SECONDS: LongTakePartSeconds = 5
 const LONG_TAKE_MODES: Mode[] = ['reference', 'text', 'opening', 'frames', 'lip_sync']
 const LONG_TAKE_END_FRAMES_MAX = 8
 // Mirrors backend long_take_frames / long_take_delivered_frames: frames of part 1, of later parts, and carried frames.
-const LONG_TAKE_FIRST_FRAMES: Record<LongTakePartSeconds, number> = { 5: 124, 7: 175, 10: 243 }
-const LONG_TAKE_LATER_FRAMES: Record<LongTakePartSeconds, Record<LongTakeContinuity, number>> = { 5: { visual: 141, hard: 158 }, 7: { visual: 175, hard: 175 }, 10: { visual: 260, hard: 260 } }
+const LONG_TAKE_FIRST_FRAMES: Record<LongTakePartSeconds, number> = { 5: 124, 7: 175, 10: 243, 15: 362 }
+const LONG_TAKE_LATER_FRAMES: Record<LongTakePartSeconds, Record<LongTakeContinuity, number>> = { 5: { visual: 141, hard: 158 }, 7: { visual: 175, hard: 175 }, 10: { visual: 260, hard: 260 }, 15: { visual: 362, hard: 362 } }
 const LONG_TAKE_CARRIED: Record<LongTakeContinuity, number> = { visual: 22, hard: 39 }
 
 const PART_CUT_LABEL: Record<PartCut, string> = { continue: 'המשך', cut: 'חיתוך', cutback: 'חזרה לרחב' }
@@ -2878,18 +2887,23 @@ function longTakeDeliveredSeconds(parts: number, continuity: LongTakeContinuity,
   return Math.round(frames / 24 * 1000) / 1000
 }
 // Frames each long-take part renders (backend LONG_TAKE_PART_FRAMES, later parts; Hard picture 5 s parts 158).
-const LONG_TAKE_PART_FRAMES: Record<LongTakePartSeconds, number> = { 5: 141, 7: 175, 10: 260 }
+const LONG_TAKE_PART_FRAMES: Record<LongTakePartSeconds, number> = { 5: 141, 7: 175, 10: 260, 15: 362 }
 // Issue #86: minutes per long-take part, from the measured runs (God, int8; small pictures where noted):
 // 5 s 1 MP 2 parts 612 s (lab b08f8802); 5 s 1.5 MP 3 parts 29 min (lab 2026-11-20); 7 s 1 MP 4 parts 30.3 min
-// (app test 13aa2cfa, small pictures); 7 s 1.5 MP 9 parts ~2.3 h (lab h60); 10 s 1 MP 3 parts 38 min (lab r10x3).
-const LONG_TAKE_PART_MINUTES: Record<LongTakePartSeconds, Partial<Record<'1' | '1.5', number>>> = { 5: { '1': 5, '1.5': 10 }, 7: { '1': 7.5, '1.5': 15 }, 10: { '1': 13 } }
+// (app test 13aa2cfa, small pictures); 7 s 1.5 MP 9 parts ~2.3 h (lab h60); 10 s 1 MP 3 parts 38 min (lab r10x3);
+// 15 s 0.8 MP 2 parts 32 min (lab r15x2_08mp_v2, issue #95).
+type SizeKey = '0.8' | '1' | '1.5'
+const LONG_TAKE_PART_MINUTES: Record<LongTakePartSeconds, Partial<Record<SizeKey, number>>> = { 5: { '1': 5, '1.5': 10 }, 7: { '1': 7.5, '1.5': 15 }, 10: { '1': 13 }, 15: { '0.8': 16 } }
+const sizeKey = (megapixels: number): SizeKey => megapixels < 0.9 ? '0.8' : megapixels > 1 ? '1.5' : '1'
+// Issue #95: 15 s parts run at 0.8 MP with Hard picture, up to 6 parts (90 s).
+const LONG_TAKE_15S_MAX_PARTS = 6
 
 // Issue #88: the measured runs are int8. Standard attention ran 101.7 s/step against ~47 s with int8 (7 s parts at 1 MP,
 // 2026-11-29, first + last test 0d8d4783, healthy 276 W); Sage is ~16 % slower than int8 (the app's attention note).
 const LONG_TAKE_ATTENTION_FACTOR: Partial<Record<AttentionMode, number>> = { int8: 1, sage: 1.16, standard: 1.8 }
 
 function longTakeMinutes(parts: number, seconds: LongTakePartSeconds, megapixels: number, attention: AttentionMode = 'int8'): number | null {
-  const perPart = LONG_TAKE_PART_MINUTES[seconds][megapixels > 1 ? '1.5' : '1']
+  const perPart = LONG_TAKE_PART_MINUTES[seconds][sizeKey(megapixels)]
   return perPart ? parts * perPart * (LONG_TAKE_ATTENTION_FACTOR[attention] ?? 1) : null
 }
 

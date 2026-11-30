@@ -919,13 +919,21 @@ def long_take_parts(prompt: str) -> list[str]:
 
 # Issue #84: frames per part (17n+5) by part length and continuity, as rendered in the lab (2026-11-24/25):
 # 5 s 124 / 141 (Visual) or 158 (Hard picture); 7 s 175 / 175 (9 x 7 s at 1.5 MP = 52.6 s, cut-back takes);
-# 10 s 243 / 260 (3 x 10 s at 1 MP = 28.5 s, 60 s in 2 batches).
+# 10 s 243 / 260 (3 x 10 s at 1 MP = 28.5 s, 60 s in 2 batches); issue #95: 15 s 362 / 362 at 0.8 MP with Hard
+# picture only (2 x 15 s = 28.5 s, 685 frames, in 32 min, peak RAM 45 GB).
 LONG_TAKE_PART_FRAMES = {
     5: {"visual": (124, 141), "hard": (124, 158)},
     7: {"visual": (175, 175), "hard": (175, 175)},
     10: {"visual": (243, 260), "hard": (243, 260)},
+    15: {"hard": (362, 362)},
 }
 LONG_TAKE_BATCH_PARTS = 3  # parts per batch inside one job; RAM climbs ~2.5-3 GB per part within one prompt
+# Issue #95: two 15 s parts already peaked at 45 GB of RAM in one prompt, so 15 s takes run 2 parts per batch.
+LONG_TAKE_BATCH_PARTS_BY_SECONDS = {15: 2}
+
+
+def long_take_batch_size(part_seconds: int) -> int:
+    return LONG_TAKE_BATCH_PARTS_BY_SECONDS.get(int(part_seconds), LONG_TAKE_BATCH_PARTS)
 # MiniMax Chunk FeedForward + Low VRAM Attention (T8 pack): needed for 7 s and 10 s parts on 10 GB (lab 2026-11-24:
 # 10 s parts spill without them; the 15 s beast pass went from 2 h 13 min to 51 min with them).
 MEMORY_NODE_CLASSES = {"MiniMaxH3ChunkFeedForwardT8Advanced", "MiniMaxH3LowVRAMAttentionT8Advanced"}
@@ -934,6 +942,8 @@ MEMORY_NODE_CLASSES = {"MiniMaxH3ChunkFeedForwardT8Advanced", "MiniMaxH3LowVRAMA
 def long_take_frames(parts: int, continuity: str = "visual", part_seconds: int = LONG_TAKE_PART_SECONDS,
                      cuts: list[str] | None = None) -> list[int]:
     """Frames each part renders. A cut part (issue #91) carries nothing, so it renders a first part's length."""
+    if continuity not in LONG_TAKE_PART_FRAMES[part_seconds]:
+        raise ValueError(f"{part_seconds} s parts run with Hard picture only")
     first, later = LONG_TAKE_PART_FRAMES[part_seconds][continuity]
     cuts = cuts or []
     return [first] + [first if index < len(cuts) and cuts[index] != "continue" else later for index in range(1, parts)]
@@ -1201,7 +1211,7 @@ def long_take_workflow(nodes: dict, prompts: list[str], seed: int, steps: int, w
     if continuity not in LONG_TAKE_CONTINUITY:
         raise ValueError("Long-take continuity must be visual or hard")
     if part_seconds not in LONG_TAKE_PART_FRAMES:
-        raise ValueError("Long-take parts are 5, 7 or 10 seconds")
+        raise ValueError("Long-take parts are 5, 7, 10 or 15 seconds")
     frames = long_take_frames(len(prompts), continuity, part_seconds, cuts)
     shots = [{"id": f"part_{index + 1}", "prompt": text, "length": length,
               "seed": str((seed + index * 7919) % 2**48)}

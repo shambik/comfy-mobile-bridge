@@ -57,7 +57,8 @@ from .library import (assign_asset, create_folder, create_project, delete_folder
                       rename_asset, rename_folder, rename_project, resolve_asset_path,
                       validate_location)
 from .media import extract_last_frame
-from .reference_prep import add_layout_sentence, add_sentence, master_sentence, prepare_reference
+from .reference_prep import (LAYOUT_AREA_15S, add_layout_sentence, add_sentence, faces_only_sentence, master_sentence,
+                             prepare_reference)
 from .post_process import (H3_DETAIL, UPLOAD_MAX_BYTES, UPLOAD_TYPES, VISUAL_ENHANCER_METHODS, aspect_label,
                            h3_detail_input_command, plan_h3_detail, plan_post_process, post_title, prepare_upload,
                            note_cut_check, probe_video, smoothing_cuts)
@@ -2932,8 +2933,16 @@ async def create_jobs(
             if part_seconds == 10 and generation.width * generation.height > 1_100_000:
                 # Issue #84, lab 2026-11-25: 10 s parts at 1.5 MP spill even with the memory nodes.
                 raise HTTPException(400, "10 s parts run at 1 MP only; at 1.5 MP use 7 s parts")
+            if (part_seconds == 15) != (generation.megapixels == 0.8):
+                # Issue #95, lab 2026-11-25: 15 s parts spill at 1 MP; they fit at 0.8 MP, which is only for them.
+                raise HTTPException(400, "15 s parts run at 0.8 MP, and 0.8 MP is only for 15 s parts")
+            if long_parts * part_seconds > 90:
+                raise HTTPException(400, f"A long take is at most 90 seconds ({90 // part_seconds} parts of "
+                                         f"{part_seconds} s)")
         elif not SKIN_DURATION_RANGE[0] <= duration <= SKIN_DURATION_RANGE[1]:
             raise HTTPException(400, "The Singularity skin engine supports 2 to 7 seconds")
+        if long_parts <= 1 and generation.megapixels == 0.8:
+            raise HTTPException(400, "0.8 MP is only for 15 s long-take parts")
         if skin_options_value["flow"] == "pika" and (generation.steps != PIKA_STEPS or generation.workflow_variant == "skin_app"):
             raise HTTPException(400, f"The Pika flow runs {PIKA_STEPS} steps in the T8 tiers")
         if skin_options_value["speed_lora"] == "pika" and not (SKIN_MODELS / "loras" / PIKA_REF2VA_LORA).exists():
@@ -3050,6 +3059,12 @@ async def create_jobs(
         # a close-up part keeps the place but not the framing.
         layout_number = ref_roles.index("layout") + 1 + (1 if image and mode == "reference" else 0)
         prompts = [add_layout_sentence(text, layout_number, closeup=not wide[index]) for index, text in enumerate(prompts)]
+        offset = 1 if image and mode == "reference" else 0
+        face_numbers = [index + 1 + offset for index, role in enumerate(ref_roles) if role == "face"]
+        if long_take and face_numbers and (skin_options_value or {}).get("part_seconds") == 15:
+            # Issue #95: the 15 s run that held the place told every part the face pictures are only for faces.
+            line = faces_only_sentence(face_numbers, layout_number)
+            prompts = [add_sentence(text, line) if "only for" not in text else text for text in prompts]
     if long_take and "cutback" in cuts:
         # Issue #91: the master frame comes in as the last picture from the cut back on; the cut back and the wide
         # parts after it name it (the lab's fix 2c).
@@ -3093,7 +3108,10 @@ async def create_jobs(
                 if role != "full" or crop:
                     # Issue #86: the model gets only the marked area, scaled down for face and layout.
                     try:
-                        prepared, _ = await asyncio.to_thread(prepare_reference, Path(path), role, crop, INPUT)
+                        # issue #95: 15 s parts use the bigger location picture of their lab run
+                        area = (LAYOUT_AREA_15S if role == "layout" and long_take
+                                and (skin_options_value or {}).get("part_seconds") == 15 else None)
+                        prepared, _ = await asyncio.to_thread(prepare_reference, Path(path), role, crop, INPUT, area)
                     except (ValueError, OSError) as exc:
                         raise HTTPException(400, f"Reference picture {index + 1}: {exc}") from exc
                     Path(path).unlink(missing_ok=True)

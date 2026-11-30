@@ -213,6 +213,10 @@ same four cropped small (~1.2 MP in all) fit and were faster.
 Issue #86 puts this in the form: face crops (at most 0.3 MP) and a layout picture (~0.33 MP), the total shown and a
 warning above ~1.5 MP for long takes; and a batch that goes over ~55 GB of RAM makes the rest of the take run 2 parts
 per batch.
+**15 s parts at 0.8 MP (issue #95).** A 15 s part (362 frames) at 1 MP sat in step 1 for 13 min at 134 W with the
+nodes and 3 small pictures (a spill). At 0.8 MP (1184x672) two of them ran in 32 min, VRAM 9.9 GB, no spill, so the
+app offers 15 s parts only at 0.8 MP (and 0.8 MP only for them), with Hard picture as tested. Two 15 s parts already
+took 45 GB of RAM in one prompt, so 15 s takes run 2 parts per batch; at most 6 parts (90 s). Step limit 400 s.
 
 Tried without effect on the stall: unloading before sampling, the fp16 VAE, `--reserve-vram 1.5` and `3`,
 `--disable-nvml-pressure`, `empty_cache` on slowdown, a preallocated pool, a 0.2 GB VBAR cap, async offload off alone, and

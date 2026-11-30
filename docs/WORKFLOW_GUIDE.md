@@ -728,7 +728,20 @@ and only the last one deletes the checkpoints. Lab 2026-11-24/25 (God int8, man 
   joins smooth, no mid-part cut. 60 s = 2 batches of 3 joined smoothly at 30 s (53.6 min batch). With big sheets and
   short prompts a 10 s part cut mid-part (outfit and background changed at 5.2 s), so use the recipe below.
 - 10 s at 1.5 MP sat in step 1 for ~29 min at 135 W (a spill) even with the nodes, so the app refuses it. 10 s without
-  the nodes spilled in part 2 (594 s for step 1 at ~150 W). 15 s parts at 1 MP spilled with 3 pictures; not offered.
+  the nodes spilled in part 2 (594 s for step 1 at ~150 W). 15 s parts at 1 MP spilled with 3 pictures (see below).
+- **15 s parts at 0.8 MP** (issue #95; the 15 s button sets 0.8 MP, 1184x672 or 672x1184, and Hard picture; up to 6
+  parts, 2 per batch). Lab 2026-11-25: 2 x 15 s at 0.8 MP with the sheets' face crops: 31 min, no spill, but part 2 cut
+  away for 4.7 s to his portrait on its grey studio background. v2 (`r15x2_08mp_v2`): face pictures cropped from
+  close-ups taken in the café (~0.35 MP), the location picture at 944x536 (~0.5 MP) and a line in every part, "<Picture 1>
+  and <Picture 2> are only for their faces: they are always in the place from <Picture 3>, never against a plain or
+  studio background": 28.5 s (685 frames) in 32 min, VRAM 9.9 GB, peak RAM 45 GB, no spill; H3 cut to close-ups by
+  itself and back to the right wide, no studio background. The app does the same: with 15 s parts a layout picture is
+  sent at ~0.5 MP, and with face pictures and a layout picture every part gets that line. Take face pictures in the
+  scene, not studio portraits. App run 2026-11-30 (test copy, job `963d6fcb`, the lab's pictures and prompts, a new
+  seed): 2 x 15 s at 1184x672, God int8, face / face / layout = 28.5 s (685 frames) in 33.6 min, VRAM 9.9 GB, RAM peak
+  46 GB, no spill, full decode. One continuous take in the café, both people and outfits held, no cut and no studio
+  background; the join is smooth; in the last ~9 s the camera slowly pushes in to a closer two-shot although the prompt
+  asks for a locked-off camera.
 - The recipe that held the layout: Hard picture; small pictures (face crops of the sheets, a small layout still as
   `<Picture 3>`, ref size match), which also make every step faster; the same SETTING / CAMERA / AMBIENT text in every
   part, new actions from 00:01.800 (Hard picture carries ~1.6 s), no face-only actions, and an exact end pose per part
