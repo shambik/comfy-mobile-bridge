@@ -127,7 +127,7 @@ class PartCutApiTests(unittest.TestCase):
                                     headers={"X-CSRF-Token": self.token})
         with patch("backend.main.singularity_ready", return_value=True), \
              patch("backend.main.save_image", new=AsyncMock(side_effect=lambda *_a, **_k: next(names))), \
-             patch("backend.main.prepare_reference", side_effect=lambda src, role, crop, dest: (Path(f"C:/safe/ref_{role}_{Path(src).name}"), (400, 400))):
+             patch("backend.main.prepare_reference", side_effect=lambda src, role, crop, dest, area=None: (Path(f"C:/safe/ref_{role}_{Path(src).name}"), (400, 400))):
             text_mode = post(mode="text", attention_mode="standard", upload={"_": ("x", b"", "text/plain")},
                              skin_options=json.dumps({"parts": 4, "part_seconds": 7, "part_cuts": CUTBACK}))
             wrong = post(skin_options=json.dumps({**options, "part_cuts": CUTBACK[:3]}))

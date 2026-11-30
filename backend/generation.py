@@ -93,7 +93,7 @@ SKIN_OPTION_CHOICES = {
     "parts": (1, 2, 3, 4, 5, 6, 7, 8, 9),
     # Issue #84: seconds per long-take part. 7 s and 10 s get the memory nodes; 10 s only at 1 MP (lab: 1.5 MP
     # spills even with them).
-    "part_seconds": (5, 7, 10),
+    "part_seconds": (5, 7, 10, 15),
     # How a long take continues into each later part (issue #80, the user chooses): "visual" guides it with the
     # previous part's last 22 frames (default); "hard" locks the last 39 frames of picture and sound. Ignored
     # without a long take.
@@ -106,6 +106,9 @@ SKIN_OPTION_RANGES = {
     "shift_video": (1.0, 30.0), "shift_audio": (1.0, 30.0), "tail_steps": (0, 4),
 }
 SKIN_SIZES = {
+    # Issue #95: 0.8 MP is only for 15 s long-take parts (lab r15x2_08mp_v2 at 1184x672: 2 x 15 s in 32 min, no spill;
+    # 15 s parts at 1 MP spilled in step 1).
+    0.8: {"9:16": (672, 1184), "16:9": (1184, 672)},
     1.0: {"9:16": (768, 1344), "16:9": (1344, 768)},
     1.5: {"9:16": (928, 1632), "16:9": (1632, 928)},
 }
@@ -335,7 +338,7 @@ def _normalize_singularity(mode, steps, encoder, turbo_profile, megapixels, aspe
     except (TypeError, ValueError):
         raise ValueError("Megapixels must be a number") from None
     if size_megapixels not in SKIN_SIZES:
-        raise ValueError("The Singularity skin engine runs at 1.0 or 1.5 megapixels")
+        raise ValueError("The Singularity skin engine runs at 1.0 or 1.5 megapixels (0.8 for 15 s long-take parts)")
     aspect = aspect_ratio or "9:16"
     if aspect not in SKIN_SIZES[size_megapixels]:
         raise ValueError("The Singularity skin engine was tested at 9:16 and 16:9 only")
@@ -440,6 +443,9 @@ def normalize_skin_options(raw: str | dict | None) -> dict:
         raise ValueError("The Pika flow has no tail-detail steps")
     options["ref_roles"], options["ref_crops"] = _reference_roles(options["ref_roles"], options["ref_crops"])
     options["part_cuts"] = _part_cuts(options["part_cuts"])
+    if options["part_seconds"] == 15:
+        # Issue #95: 15 s parts were measured with Hard picture only (39 carried frames, 362 per part).
+        options["continuity"] = "hard"
     if options["model"] == "prism":
         # Issue #91, lab 2026-11-25: PRISM as its author runs it - no speed LoRA, no People LoRA, beta57.
         options.update(speed_lora="none", people_strength=0.0, scheduler="beta57")

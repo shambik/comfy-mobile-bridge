@@ -272,10 +272,10 @@ class LongTakeTests(unittest.TestCase):
         self.assertEqual([s["length"] for s in json.loads(graph["301"]["inputs"]["plan_json"])["shots"]], [175, 175])
         self.assertEqual(graph["301"]["inputs"]["default_duration_seconds"], 7.0)
         with self.assertRaises(ValueError):
-            long_take_workflow(base, ["a", "b"], 7, 8, 928, 1632, "run", part_seconds=15)
+            long_take_workflow(base, ["a", "b"], 7, 8, 928, 1632, "run", part_seconds=12)   # 15 s: issue #95
         self.assertEqual(normalize_skin_options('{"parts": 9, "part_seconds": 7}')["part_seconds"], 7)
         self.assertEqual(normalize_skin_options('{"parts": 2}')["part_seconds"], 5)
-        for bad in ('{"parts": 10}', '{"parts": 2, "part_seconds": 15}'):
+        for bad in ('{"parts": 10}', '{"parts": 2, "part_seconds": 12}'):
             with self.assertRaises(ValueError):
                 normalize_skin_options(bad)
 

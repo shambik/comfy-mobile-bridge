@@ -19,6 +19,8 @@ from PIL import Image, ImageOps
 
 REFERENCE_ROLES = ("full", "face", "layout")
 ROLE_AREA = {"face": 300_000, "layout": 335_000}  # px: 0.3 MP face crops, 768x436 layout still
+# Issue #95: 15 s parts used a bigger location picture (944x536, ~0.5 MP) in the run that held the place.
+LAYOUT_AREA_15S = 506_000
 MIN_CROP_PX = 32
 
 
@@ -42,15 +44,16 @@ def scaled_size(width: int, height: int, area: int | None) -> tuple[int, int]:
     return max(2, int(width * factor) // 2 * 2), max(2, int(height * factor) // 2 * 2)
 
 
-def prepare_reference(source: Path, role: str, crop: list[float] | None, destination: Path) -> tuple[Path, tuple[int, int]]:
-    """Write the picture the model gets for this role; returns its path and size."""
+def prepare_reference(source: Path, role: str, crop: list[float] | None, destination: Path,
+                      area: int | None = None) -> tuple[Path, tuple[int, int]]:
+    """Write the picture the model gets for this role (at most `area` pixels when given); returns its path and size."""
     if role not in REFERENCE_ROLES:
         raise ValueError(f"Unknown reference role: {role}")
     with Image.open(source) as opened:
         image = ImageOps.exif_transpose(opened)
         image = image.convert("RGB")
     image = image.crop(crop_box(image.width, image.height, crop))
-    size = scaled_size(image.width, image.height, ROLE_AREA.get(role))
+    size = scaled_size(image.width, image.height, area or ROLE_AREA.get(role))
     if size != image.size:
         image = image.resize(size, Image.Resampling.LANCZOS)
     destination.mkdir(parents=True, exist_ok=True)
@@ -66,6 +69,17 @@ def layout_sentence(number: int, closeup: bool = False) -> str:
                 f"<Picture {number}>, but this part has its own closer framing.")
     return (f"<Picture {number}> is the setting and blocking reference: the place and exactly where everyone is. "
             f"The setting, the light and everyone's places stay exactly as in <Picture {number}> for the whole video.")
+
+
+def faces_only_sentence(face_numbers: list[int], layout_number: int) -> str:
+    """Issue #95: the line of the 15 s run that held the place (lab r15x2_08mp_v2). Without it, part 2 of the first
+    try cut away for 4.7 s to a reference portrait on its grey studio background."""
+    pictures = " and ".join(f"<Picture {n}>" for n in face_numbers)
+    if len(face_numbers) == 1:
+        return (f"{pictures} is only for the face: that person is always in the place from <Picture {layout_number}>, "
+                f"never against a plain or studio background.")
+    return (f"{pictures} are only for their faces: they are always in the place from <Picture {layout_number}>, never "
+            f"against a plain or studio background.")
 
 
 def master_sentence(number: int) -> str:

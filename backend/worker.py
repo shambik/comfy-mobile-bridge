@@ -44,7 +44,7 @@ from .workflows import (long_take_info, long_take_saved_count, long_take_saved_p
                         spectrum_workflow, standard_workflow, turbo_workflow,
                         LONG_TAKE_MODE_NODE_CLASSES, LONG_TAKE_NODE_CLASSES, LONG_TAKE_PART_SECONDS, MEMORY_NODE_CLASSES, apply_memory_nodes,
                         LONG_TAKE_SMALL_BATCH_PARTS, long_take_rest_after, add_master_frame, long_take_batch_first,
-                        long_take_master_part, long_take_part_starts, cutback_trim_command, CUTBACK_TRIM_FRAMES,
+                        long_take_master_part, long_take_batch_size, long_take_part_starts, cutback_trim_command, CUTBACK_TRIM_FRAMES,
                         long_take_batches, long_take_parts, long_take_workflow)
 
 
@@ -1246,7 +1246,11 @@ class QueueWorker:
         # Issue #91: a cut back starts a batch, so its master frame can be taken from the parts saved before it.
         part_cuts = list((json.loads(job.get("skin_options_json") or "null") or {}).get("part_cuts") or []) if long_take else []
         cut_breaks = tuple(index + 1 for index, cut in enumerate(part_cuts) if cut == "cutback")
-        batch_graphs = long_take_batches(workflow, long_take["parts"], prefix, breaks=cut_breaks) if long_take else [workflow]
+        # Issue #95: 15 s parts run 2 per batch (two of them already took 45 GB of RAM in one prompt).
+        batch_size = long_take_batch_size(int((json.loads(job.get("skin_options_json") or "null") or {})
+                                              .get("part_seconds") or LONG_TAKE_PART_SECONDS)) if long_take else 0
+        batch_graphs = (long_take_batches(workflow, long_take["parts"], prefix, size=batch_size, breaks=cut_breaks)
+                        if long_take else [workflow])
         master_frame = None
         if len(batch_graphs) > 1:
             runtime["long_take"]["batches"] = len(batch_graphs)
