@@ -1787,20 +1787,26 @@ class QueueWorker:
                 if ve:
                     rendered = work / f"chunk{index}_out.mp4"
                     command = visual_enhancer_command(VISUAL_ENHANCER_CLI, piece_options, piece, rendered)
-                    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=str(work),
-                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    chunk_started = time.monotonic()
-                    try:
-                        while process.poll() is None:
-                            if job["id"] in self.cancelled:
-                                raise RuntimeError("Generation canceled")
-                            if time.monotonic() - chunk_started > VISUAL_ENHANCER_TIMEOUT_SECONDS:
-                                raise RuntimeError(f"Visual Enhancer did not finish chunk {index + 1} in time")
-                            await asyncio.sleep(1)
-                    finally:
-                        await asyncio.to_thread(self._kill_process_tree, process)
+                    # VE's output goes to files, as in the single run: an unread pipe filled up and VE stopped on the
+                    # first chunk (issue #43, the first per-shot FSR 3 run, 2026-11-30)
+                    stderr_path = work / f"chunk{index}_ve_stderr.txt"
+                    with (work / f"chunk{index}_ve_stdout.txt").open("wb") as stdout, stderr_path.open("wb") as stderr:
+                        process = subprocess.Popen(command, stdout=stdout, stderr=stderr, cwd=str(work),
+                                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        chunk_started = time.monotonic()
+                        try:
+                            while process.poll() is None:
+                                if job["id"] in self.cancelled:
+                                    raise RuntimeError("Generation canceled")
+                                if time.monotonic() - chunk_started > VISUAL_ENHANCER_TIMEOUT_SECONDS:
+                                    raise RuntimeError(f"Visual Enhancer did not finish chunk {index + 1} in time")
+                                await asyncio.sleep(1)
+                        finally:
+                            await asyncio.to_thread(self._kill_process_tree, process)
                     if process.returncode != 0 or not rendered.is_file():
-                        raise RuntimeError(f"Visual Enhancer failed on chunk {index + 1} (exit {process.returncode})")
+                        reason = stderr_path.read_text(encoding="utf-8", errors="replace").strip()[-800:]
+                        raise RuntimeError(f"Visual Enhancer failed on chunk {index + 1} (exit {process.returncode})"
+                                           + (f": {reason}" if reason else ""))
                     parts.append(rendered)
                 else:
                     name = f"{prefix}_chunk{index}.mp4"
@@ -1854,7 +1860,8 @@ class QueueWorker:
             update_job(job["id"], status="verifying", phase="verifying", progress=1, eta_seconds=0)
             probe = await asyncio.to_thread(media_probe, output, require_audio=not bool(job.get("no_audio")))
             metrics = {"generation_seconds": round(time.monotonic() - started, 1), "ffprobe": probe,
-                       "chunks": {"count": len(chunks), "kept_frames": keeps, "expected_frames": options["frames"]}}
+                       "chunks": {"count": len(chunks), "kept_frames": keeps, "expected_frames": options["frames"],
+                              "cuts": options.get("cuts") or []}}
             update_job(job["id"], status="completed", phase="completed", progress=1, eta_seconds=0,
                        output_path=str(output), metrics=metrics, finished_at=now_iso(), error=None)
             await asyncio.to_thread(finalize_completed_asset, "job", job["id"])

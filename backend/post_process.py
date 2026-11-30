@@ -11,7 +11,8 @@ remake, The Last Fold, Pirate & Inventor) is allowed:
   at 1080p it peaked at 9.77 GB, the edge where this card spills. Lanczos: up to 300 frames (a 5 s 60 fps clip, 73 s).
   Smoothing takes sources up to 30 fps. FILM at 2560x1456 spilled past 10 GB (12+ min per window).
 - Longer clips (issue #44): one run of the 18 s, 432-frame 736x1280 clip worked for every method; longer or bigger
-  clips are processed in chunks inside one job (see CHUNKED_METHODS); Visual Enhancer is never chunked.
+  clips are processed in chunks inside one job (see CHUNKED_METHODS); Visual Enhancer is chunked only at hard
+  cuts (issue #43, CUT_METHODS).
 - Visual Enhancer v22.0 (issue #39, lab 2026-11-08/09), run through the user's own VE_CLI.exe, not ComfyUI:
   RTX Video Super Resolution upscale (11-13 s per shot to 2560 wide, ~1.5 GB; 1920 wide 7 s) and FSR 3 frame
   generation x2 (5-7.5 s, <1 GB). Tested on 1632x928 24 fps (124 frames) and 1920x1080 / 1080x1920 30 fps
@@ -21,6 +22,7 @@ remake, The Last Fold, Pirate & Inventor) is allowed:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from fractions import Fraction
 from pathlib import Path
@@ -70,9 +72,81 @@ STANDARD_RATIO_TOLERANCE = 0.04
 # tests/post_full_clip): RIFE 42 s / 1.5 GB, FILM 143 s / 4.7 GB, Lanczos 110 s / 1.1 GB, Real-ESRGAN x2 to 1472x2560
 # 530 s / 6.8 GB, all in one run. The ComfyUI methods hold the whole clip in RAM, so their single-run limit is that
 # many frame-pixels (bigger frames: fewer frames per run). Visual Enhancer (RTX VSR 48 s, FSR 3 14 s on the same clip)
-# streams frame by frame and is never chunked.
+# streams frame by frame and is never chunked for length (FSR 3 only at hard cuts, see CUT_METHODS).
 WHOLE_RUN_PIXEL_FRAMES = 432 * 736 * 1280
 CHUNKED_METHODS = ("rife", "film", "gan", "lanczos")
+
+# Cut-aware smoothing (issue #43). RIFE and FILM blend the last frame of one shot into the first of the next at a hard
+# cut: one ghost frame (lab job 918e1072). Before a RIFE/FILM job is queued, its cuts are found on the CPU: a frame is
+# a cut when FFmpeg's scene score is at least 0.2 AND the PSNR to the previous frame is at most 15, measured on a
+# 320 px copy (scene) and a 320x180 grey copy (PSNR). Measured 2026-11-09: cuts 0.24-0.50 / 10.8-13.8; the fastest
+# moves without a cut (spark flash, camera swing, Pika jump) 0.01-0.07 / 17.6-24.7. The app's cut-back takes
+# (2026-11-30): 0.38-0.42 / 11.5-12.8 at exactly the cut frames. Each shot is then smoothed on its own (the cut
+# becomes a chunk edge), and the gap the ghost frame filled holds the shot's last real frame, so the frame count and
+# the sound stay as before. FSR 3 blends a warped ghost at a cut too (app test 2026-11-30: the frame before each cut
+# matched neither shot, 14 / 27-29 dB); it is split the same way, one Visual Enhancer run per shot (it never needs
+# chunks for length). Its extra frame after a shot's last frame is a copy of that frame (72 dB), so it holds the cut by
+# itself and no padding is added.
+CUT_METHODS = ("rife", "film", "fsr3")
+CUT_SCENE_MIN = 0.2
+CUT_PSNR_MAX = 15.0
+MIN_SHOT_FRAMES = 4      # a shot shorter than this at the start or end is not split off
+CUT_ISOLATION = 8        # frames: two cut-like jumps closer than this are fast motion (find_cuts)
+CUT_SIGNALS_GRAPH = ("[0:v]split[x][y];[x]scale=320:-2,select='gte(scene,0)',metadata=print[xs];"
+                     "[y]scale=320:180,format=gray,split[a][b];[a]trim=start_frame=1,setpts=PTS-STARTPTS[a1];"
+                     "[b]setpts=PTS-STARTPTS[b1];[a1][b1]psnr=stats_file=-[p]")
+
+
+def cut_signals_command(path: Path) -> list[str]:
+    """One FFmpeg pass: each frame's scene score (stderr) and its PSNR to the previous frame (stdout)."""
+    return ["ffmpeg", "-v", "info", "-nostats", "-i", str(path), "-filter_complex", CUT_SIGNALS_GRAPH,
+            "-map", "[xs]", "-f", "null", "-", "-map", "[p]", "-f", "null", "-"]
+
+
+def find_cuts(scores: list[float], psnr: list[float]) -> list[int]:
+    """The frames that start a new shot. scores[i] compares frame i with frame i-1, psnr[i-1] too.
+
+    A cut stands alone: a frame that passes the rule with another one within CUT_ISOLATION frames is fast motion,
+    not a cut. Sweep of all 773 finished lab clips (2026-11-30): the rule alone flagged 17 clips with a "cut" every
+    4 frames (a run, a man sitting down), the video VAE's 4-frame steps jumping on fast moves; with this check none
+    remain. Of the weakest detections left, 6 of 8 were real cuts on the frames; the other 2 (0.20-0.24 / 13.4-14.9,
+    one uploaded clip that jumps by itself) only cost one held frame."""
+    frames = len(scores)
+    passed = [index for index in range(1, frames) if index - 1 < len(psnr)
+              and scores[index] >= CUT_SCENE_MIN and psnr[index - 1] <= CUT_PSNR_MAX]
+    return [index for index in passed
+            if not any(0 < abs(index - other) <= CUT_ISOLATION for other in passed)
+            and MIN_SHOT_FRAMES <= index <= frames - MIN_SHOT_FRAMES]
+
+
+def detect_cuts(path: Path) -> list[int]:
+    """The hard cuts in a video (CPU, under a second for a 27 s 1632x928 take)."""
+    out = subprocess.run(cut_signals_command(path), capture_output=True, text=True, timeout=600)
+    if out.returncode:
+        raise ValueError("The cut check could not read the video")
+    scores = [float(v) for v in re.findall(r"lavfi\.scene_score=([\d.]+)", out.stderr)]
+    psnr = [99.0 if v == "inf" else float(v) for v in re.findall(r"psnr_avg:([\d.]+|inf)", out.stdout)]
+    return find_cuts(scores, psnr)
+
+
+CUT_CHECK_FAILED = "The cut check could not read the video, so it was smoothed as one shot"
+
+
+def smoothing_cuts(path: Path, operation: str, method: str) -> list[int] | None:
+    """Cuts for a RIFE/FILM smoothing job ([] for anything else). None when the check could not read the video: the
+    job still runs, as one shot, and says so (note_cut_check)."""
+    if operation != "interpolate" or method not in CUT_METHODS:
+        return []
+    try:
+        return detect_cuts(path)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def note_cut_check(options: dict, cuts: list[int] | None) -> dict:
+    if cuts is None:
+        options.setdefault("warnings", []).append(CUT_CHECK_FAILED)
+    return options
 
 
 def single_run_frames(method: str, width: int, height: int) -> int | None:
@@ -83,26 +157,38 @@ def single_run_frames(method: str, width: int, height: int) -> int | None:
 
 
 def chunk_plan(method: str, operation: str, frames: int, width: int = 736, height: int = 1280,
-               multiplier: int = 2) -> list[dict]:
-    """The chunks of a long clip ({start, count, borrow}); empty when one run covers it. A RIFE xN run holds N/2
+               multiplier: int = 2, cuts: list[int] | tuple = ()) -> list[dict]:
+    """The chunks of a long clip ({start, count, borrow, cut}); empty when one run covers it and there is no cut. A RIFE xN run holds N/2
     times the frames of a x2 run in RAM, so its chunks are sized from the one measured x5 run (issue #52: 124 frames at
-    1632x928)."""
+    1632x928). Smoothing never crosses a cut (issue #43): every shot is chunked on its own, and the chunk that ends a
+    shot is marked "cut" (it borrows nothing; its gap holds its last frame)."""
     size = single_run_frames(method, width, height)
     if size is not None and operation == "interpolate" and multiplier > 2:
         # anchored to the measured RIFE x5 run: 124 frames at 1632x928 in one run (~50 at 2560x1440)
         size = max(8, RIFE_HIGH_MAX_FRAMES * RIFE_HIGH_MAX_PIXELS * RIFE_HIGH_MULTIPLIER // (width * height * multiplier))
-    if size is None or frames <= size:
+    cuts = sorted(c for c in cuts if 0 < c < frames) if operation == "interpolate" else []
+    if size is None:               # Visual Enhancer streams any length: one chunk per shot, only when there are cuts
+        if not cuts:
+            return []
+        size = frames + 1
+    if frames <= size and not cuts:
         return []
     if operation == "interpolate":
         size -= 1                                   # a chunk also reads the next chunk's first frame
-    pieces = -(-frames // size)                     # as few chunks as possible, of even length
-    even = -(-frames // pieces)
-    chunks, start = [], 0
-    while start < frames:
-        count = min(even, frames - start)
-        chunks.append({"start": start, "count": count,
-                       "borrow": operation == "interpolate" and start + count < frames})
-        start += count
+    chunks, edges = [], [0, *cuts, frames]
+    for shot_start, shot_end in zip(edges, edges[1:]):
+        length = shot_end - shot_start
+        pieces = -(-length // size)                 # as few chunks as possible, of even length
+        even = -(-length // pieces)
+        start = shot_start
+        while start < shot_end:
+            count = min(even, shot_end - start)
+            ends_shot = start + count >= shot_end
+            chunk = {"start": start, "count": count, "borrow": operation == "interpolate" and not ends_shot}
+            if ends_shot and shot_end < frames:
+                chunk["cut"] = True
+            chunks.append(chunk)
+            start += count
     return chunks
 
 
@@ -111,12 +197,13 @@ def chunk_keep(options: dict, chunk: dict) -> int:
 
     Upscale: one per input frame. RIFE/FILM give 2n-1 frames for n inputs: a chunk that borrowed the next frame keeps
     2n (through the seam midpoint), the last chunk keeps all 2n-1. FSR 3 gives 2n (it also adds one after the last
-    frame): keep 2n, so the whole clip ends like a single FSR 3 run."""
+    frame): keep 2n, so the whole clip ends like a single FSR 3 run. A chunk that ends a shot (issue #43) keeps 2n
+    too: its 2n-1 frames plus its last frame held where the ghost frame would have been."""
     n = chunk["count"]
     if options["operation"] == "upscale" or options["method"] == "fsr3":
         return n if options["operation"] == "upscale" else 2 * n
     multiplier = int(options.get("multiplier") or 2)    # RIFE xN: (n - 1) * N + 1 frames, N per input through a seam
-    return multiplier * n if chunk["borrow"] else multiplier * (n - 1) + 1
+    return multiplier * n if chunk["borrow"] or chunk.get("cut") else multiplier * (n - 1) + 1
 
 
 def probe_video(path: Path) -> dict:
@@ -166,7 +253,7 @@ def post_warnings(method: str, width: int, height: int, fps: float) -> list[str]
 
 
 def plan_post_process(source: dict, operation: str, method: str, long_side: int | None = None,
-                      fps_target: int | None = None) -> dict:
+                      fps_target: int | None = None, cuts: list[int] | None = None) -> dict:
     """Plan the request and return the stored options (raises ValueError only for impossible requests). User decision
     2026-11-29: no size, frame-rate or length limits on upscaling and smoothing; long or big clips run in chunks
     inside the job, and what goes past the lab's measurements is recorded as warnings."""
@@ -183,9 +270,12 @@ def plan_post_process(source: dict, operation: str, method: str, long_side: int 
     warnings = post_warnings(method, width, height, fps)
     if warnings:
         options["warnings"] = warnings
+    cuts = [c for c in (cuts or []) if 0 < c < frames] if operation == "interpolate" and method in CUT_METHODS else []
+    if cuts:
+        options["cuts"] = cuts            # issue #43: each shot is smoothed on its own
     if fps_target is not None:
         return _plan_rife_high_fps(options, operation, method, fps_target)
-    chunks = chunk_plan(method, operation, frames, width, height)
+    chunks = chunk_plan(method, operation, frames, width, height, cuts=cuts)
     if chunks:
         options["chunks"] = chunks
     if operation == "interpolate":
@@ -236,7 +326,7 @@ def _plan_rife_high_fps(options: dict, operation: str, method: str, fps_target: 
     options.update(width=width, height=height, fps=float(fps_target), fps_target=fps_target, multiplier=multiplier,
                    graph_fps=graph_fps, keep_every=keep_every or 0,
                    frames=-(-produced // keep_every) if keep_every else round(produced * fps_target / graph_fps))
-    chunks = chunk_plan(method, operation, frames, width, height, multiplier)
+    chunks = chunk_plan(method, operation, frames, width, height, multiplier, options.get("cuts") or ())
     if chunks:
         options["chunks"] = chunks
     return options
@@ -280,7 +370,12 @@ def chunk_join_command(options: dict, parts: list[Path], source: Path, output: P
     if options["method"] == "rtx":
         width, height = options["width"], options["height"]
         crop = f",crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1"
-    graph = [f"[{i}:v]trim=start_frame=0:end_frame={keep},setpts=PTS-STARTPTS[v{i}]" for i, keep in enumerate(keeps)]
+    multiplier = int(options.get("multiplier") or 2)
+    # a chunk that ends a shot (issue #43) holds its last frame for the frames that would have blended into the next
+    hold = [f"tpad=stop_mode=clone:stop={multiplier - 1}," if chunk.get("cut") and options["method"] != "fsr3" else ""
+            for chunk in options["chunks"]]   # FSR 3 already ends each shot on a copy of its last frame
+    graph = [f"[{i}:v]{hold[i]}trim=start_frame=0:end_frame={keep},setpts=PTS-STARTPTS[v{i}]"
+             for i, keep in enumerate(keeps)]
     graph.append("".join(f"[v{i}]" for i in range(len(parts)))
                  + f"concat=n={len(parts)}:v=1:a=0,setpts=N/({fps})/TB{crop}[v]")
     command = ["ffmpeg", "-v", "error", "-y"]
