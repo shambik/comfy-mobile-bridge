@@ -190,6 +190,8 @@ AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 SKIN_MODELS = _as_path(comfy_config.get("skin_models"), MODELS)
 SINGULARITY_MODEL = "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"
 SINGULARITY_FULL_MODEL = "Minimax-h3_Singularity_ref2va_v1.3_int8.safetensors"
+# Issue #91: PRISM (Singularity x 10Eros-Max merge), its author's settings: no LoRA, euler/beta57, shift 12/3, 8 steps.
+PRISM_MODEL = "PRISM_DMAD_PDMD_int8.safetensors"
 SKIN_PEOPLE_LORA = "h3-realism-people-t2v-i2v-r2v.safetensors"
 SKIN_REF2V_8STEP_LORA = "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"
 # Pika H3 Flex (Pika-Labs/Pika-H3-Flex, comfy/loras): one LoRA per H3 base, 6-step sampling.

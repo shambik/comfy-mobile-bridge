@@ -16,6 +16,17 @@ STARVED = {"gpu_util_percent": 100, "gpu_power_w": 136, "gpu_memory_util_percent
 
 
 class SpillRuleTests(unittest.TestCase):
+    def test_a_finished_sampler_is_not_a_running_step(self):
+        # issue #91: after 8/8 the job decodes, saves and loads the next batch; none of that is a step
+        from backend.spill_rules import StepClock
+        clock = StepClock()
+        self.assertEqual(clock.feed(7, 8, 0), 0.0)
+        self.assertEqual(clock.feed(7, 8, 80), 80.0)      # step 8 of 8 running
+        self.assertEqual(clock.feed(8, 8, 90), 0.0)       # finished
+        self.assertEqual(clock.feed(8, 8, 600), 0.0)      # still finished: decode / join / next batch loading
+        self.assertEqual(clock.feed(0, 8, 610), 0.0)      # the next part's sampler starts timing from here
+        self.assertEqual(clock.feed(0, 8, 700), 90.0)
+
     def test_step_limits_follow_the_users_numbers(self):
         # 10 s 1 MP 200 s, 10 s 1.5 MP 450 s, 15 s 1 MP 400 s, 15 s 1.5 MP 1,000 s; shorter clips use the 10 s ones
         self.assertEqual(step_limit(10, 1.03), 200)

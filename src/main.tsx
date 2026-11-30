@@ -19,7 +19,9 @@ type SkinTier = 'skin_god' | 'skin_balanced' | 'skin_max' | 'skin_app'
 type SkinMegapixels = 1 | 1.5
 type OmniMegapixels = 0.6 | 1 | 1.5
 type LongTakeContinuity = 'visual' | 'hard'
-type SkinOptions = { model: 'pruned' | 'full' | 'base'; speed_lora: 'tier' | 'ema600' | 'ref8' | 'ref_v01' | 'pika' | 'none'; flow?: 't8' | 'pika'; ref_size?: 'max' | 'match'; speed_strength: number; people_strength: number; shift_video: number; shift_audio: number; scheduler: 'beta' | 'beta57' | 'native_flow'; tail_steps: number; parts?: LongTakeParts; continuity?: LongTakeContinuity; part_seconds?: LongTakePartSeconds; ref_roles?: ReferenceRole[]; ref_crops?: (ReferenceCrop | null)[] }
+type SkinOptions = { model: 'pruned' | 'full' | 'base' | 'prism'; speed_lora: 'tier' | 'ema600' | 'ref8' | 'ref_v01' | 'pika' | 'none'; flow?: 't8' | 'pika'; ref_size?: 'max' | 'match'; speed_strength: number; people_strength: number; shift_video: number; shift_audio: number; scheduler: 'beta' | 'beta57' | 'native_flow'; tail_steps: number; parts?: LongTakeParts; continuity?: LongTakeContinuity; part_seconds?: LongTakePartSeconds; ref_roles?: ReferenceRole[]; ref_crops?: (ReferenceCrop | null)[]; part_cuts?: PartCut[] }
+// Issue #91: how each long-take part starts: continue, a hard cut, or a cut back to the wide (automatic master frame).
+type PartCut = 'continue' | 'cut' | 'cutback'
 // Issue #86: per reference picture, its role and an optional marked area [x, y, w, h] (0-1).
 type ReferenceRole = 'full' | 'face' | 'layout'
 type ReferenceCrop = [number, number, number, number]
@@ -1166,7 +1168,7 @@ function App() {
   // delivers (part 1 + each later part's new frames), shorter than parts x length. (Singularity has no engine fallback.)
   const lipSyncLongTakeParts = mode === 'lip_sync' && preferences.engine === 'singularity' && preferences.skinTier !== 'skin_app' ? (preferences.skinOptions.parts ?? 1) : 1
   const lipSyncWindow = lipSyncLongTakeParts > 1
-    ? longTakeDeliveredSeconds(lipSyncLongTakeParts, preferences.skinOptions.continuity ?? 'visual', preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS)
+    ? longTakeDeliveredSeconds(lipSyncLongTakeParts, preferences.skinOptions.continuity ?? 'visual', preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS, preferences.skinOptions.part_cuts ?? [])
     : duration
   const maxAudioStart = lipSyncAudioDuration
     ? lipSyncAudioDuration > lipSyncWindow + 0.08
@@ -1249,7 +1251,9 @@ function App() {
   const longTakeParts: LongTakeParts = longTakeAllowed ? (preferences.skinOptions.parts ?? 1) : 1
   const longTakePartSeconds: LongTakePartSeconds = preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS
   const referenceRolesUsed = mode === 'reference' && effectiveEngine === 'singularity' && referenceImages.length > 0 && (referenceRoles.some(role => role !== 'full') || referenceCrops.some(Boolean))
-  const effectiveSkinOptions: SkinOptions = { ...preferences.skinOptions, flow: skinPikaFlow ? 'pika' : 't8', parts: longTakeParts, part_seconds: longTakePartSeconds,
+  const longTakeCuts: PartCut[] = Array.from({ length: longTakeParts }, (_, index) => index === 0 ? 'continue' : (preferences.skinOptions.part_cuts?.[index] ?? 'continue'))
+  const longTakeCutsUsed = longTakeParts > 1 && longTakeCuts.some(cut => cut !== 'continue')
+  const effectiveSkinOptions: SkinOptions = { ...preferences.skinOptions, flow: skinPikaFlow ? 'pika' : 't8', parts: longTakeParts, part_seconds: longTakePartSeconds, part_cuts: longTakeCutsUsed ? longTakeCuts : [],
     ref_roles: referenceRolesUsed ? referenceImages.map((_, index) => referenceRoles[index] ?? 'full') : [], ref_crops: referenceRolesUsed ? referenceImages.map((_, index) => referenceCrops[index] ?? null) : [] }
   const omniMegapixels: OmniMegapixels = preferences.omniMegapixels
   const fusedWorkflowHasFixedSteps = effectiveFusedWorkflow === 'i2v_fl2v' || effectiveFusedWorkflow === 'derope' || effectiveFusedWorkflow === 'dyrope'
@@ -2217,6 +2221,16 @@ function App() {
                     {([5, 7, 10] as LongTakePartSeconds[]).map(value => <button key={value} type="button" disabled={value === 10 && preferences.skinMegapixels > 1} className={longTakePartSeconds === value ? 'active' : ''} aria-pressed={longTakePartSeconds === value} onClick={() => { setSkinOption('part_seconds', value); setDuration(longTakeParts * value) }}><strong dir="ltr">{value} s</strong><small>{value === 5 ? 'ברירת מחדל · נבדק' : value === 7 ? 'נבדק ב־1.5 MP · 9 חלקים' : 'רק 1 MP · נבדק עד 60 שנ׳'}</small></button>)}
                   </div>
                   {longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) !== null && <p className="setting-note long-take-estimate">זמן משוער: <b dir="ltr">≈ {formatMinutes(longTakeMinutes(longTakeParts, longTakePartSeconds, preferences.skinMegapixels, effectiveAttention) as number)}</b> · {longTakeParts} חלקים × <span dir="ltr">≈{Math.round((LONG_TAKE_PART_MINUTES[longTakePartSeconds][preferences.skinMegapixels > 1 ? '1.5' : '1'] ?? 0) * (LONG_TAKE_ATTENTION_FACTOR[effectiveAttention] ?? 1) * 10) / 10} min</span> לחלק, לפי הריצות שנמדדו (God, תמונות קטנות; int8 הכי מהיר, Sage ≈×1.16, רגיל ≈×1.8). תמונות מלאות, רמות אחרות או זליגה — יותר.</p>}
+                  <div className="setting-title turbo-profile-title"><span>איך כל חלק מתחיל</span><small>המשך · חיתוך לקלוז־אפ · חזרה לרחב</small></div>
+                  <div className="part-cuts">{longTakeCuts.slice(1).map((cut, offset) => {
+                    const index = offset + 1
+                    const wideBefore = longTakeWide(longTakeCuts.slice(0, index))
+                    return <div key={index} className="part-cut-row"><span dir="ltr">{`Part ${index + 1}`}</span>
+                      {(['continue', 'cut', 'cutback'] as PartCut[]).map(value => <button key={value} type="button" disabled={value === 'cutback' && (mode !== 'reference' || wideBefore)}
+                        className={cut === value ? 'active' : ''} aria-pressed={cut === value}
+                        onClick={() => setSkinOption('part_cuts', longTakeCuts.map((current, i) => i === index ? value : current))}>{PART_CUT_LABEL[value]}</button>)}</div>
+                  })}</div>
+                  {longTakeCutsUsed && <p className="setting-note">חיתוך: החלק לא ממשיך פריימים מהקודם (קלוז־אפ או זווית אחרת). חזרה לרחב: הגשר לוקח את הפריים האחרון של החלק הרחב האחרון (master frame) ומוסיף אותו כתמונת רפרנס קטנה, כך שהחדר, המקומות, האור והבגדים חוזרים כמו שהיו; בפרומפטים נוספת שורה שמזכירה אותה. עבודה אחת: לפני כל חזרה לרחב מתחיל באץ׳ חדש. במעבדה (wide → קלוז־אפ → חזרה → המשך, 7 שנ׳, 1632×928): 27 דק׳, בלי זליגה, הסצנה הנכונה בחזרה.</p>}
                   <div className="setting-title turbo-profile-title"><span>המשכיות בין החלקים</span><small>איך כל חלק ממשיך את הקודם</small></div>
                   <div className="turbo-profile-toggle">
                     {(['visual', 'hard'] as LongTakeContinuity[]).map(value => <button key={value} type="button" className={(preferences.skinOptions.continuity ?? 'visual') === value ? 'active' : ''} aria-pressed={(preferences.skinOptions.continuity ?? 'visual') === value} onClick={() => setSkinOption('continuity', value)}><strong dir="ltr">{value === 'visual' ? 'Visual continuity' : 'Hard picture'}</strong><small>{value === 'visual' ? 'ברירת מחדל · 22 פריימים מנחים · תנועה חופשית' : '39 פריימים נעולים · מעבר יציב יותר בסצנות כבדות · פחות תנועה'}</small></button>)}
@@ -2228,7 +2242,7 @@ function App() {
                 <summary>הגדרות מתקדמות</summary>
                 <div className="skin-advanced-grid">
                   <label><span>Sampler</span><select value={skinPikaFlow ? 'pika' : 't8'} disabled={effectiveSkinTier === 'skin_app'} onChange={event => setPreferences(current => ({ ...current, skinOptions: { ...current.skinOptions, flow: event.target.value as 't8' | 'pika', tail_steps: event.target.value === 'pika' ? 0 : current.skinOptions.tail_steps } }))}><option value="t8">T8 Dual-Clock</option><option value="pika">Pika (6 steps)</option></select></label>
-                  <label><span>מודל</span><select value={preferences.skinOptions.model} onChange={event => setSkinOption('model', event.target.value as SkinOptions['model'])}><option value="pruned">Pruned 21GB</option><option value="full">Full 34GB</option></select></label>
+                  <label><span>מודל</span><select value={preferences.skinOptions.model} onChange={event => setSkinOption('model', event.target.value as SkinOptions['model'])}><option value="pruned">Pruned 21GB</option><option value="full">Full 34GB</option><option value="prism">PRISM (בלי LoRA)</option></select></label>
                   <label><span>Speed LoRA</span><select value={preferences.skinOptions.speed_lora} onChange={event => setSkinOption('speed_lora', event.target.value as SkinOptions['speed_lora'])}><option value="tier">לפי הרמה</option><option value="ema600">EMA-600 (Turbo v4)</option><option value="ref8">Ref2V 8-step</option><option value="ref_v01">Ref2VA v0.1 (האפליקציה)</option><option value="none">בלי</option></select></label>
                   <label><span>People strength</span><input dir="ltr" type="number" min="0" max="2" step="0.05" value={preferences.skinOptions.people_strength} onChange={event => setSkinOption('people_strength', clampNumber(event.target.value, 0, 2, 1))} /></label>
                   <label><span>Speed strength</span><input dir="ltr" type="number" min="0" max="2" step="0.05" value={preferences.skinOptions.speed_strength} onChange={event => setSkinOption('speed_strength', clampNumber(event.target.value, 0, 2, 1))} /></label>
@@ -2811,8 +2825,17 @@ const LONG_TAKE_FIRST_FRAMES: Record<LongTakePartSeconds, number> = { 5: 124, 7:
 const LONG_TAKE_LATER_FRAMES: Record<LongTakePartSeconds, Record<LongTakeContinuity, number>> = { 5: { visual: 141, hard: 158 }, 7: { visual: 175, hard: 175 }, 10: { visual: 260, hard: 260 } }
 const LONG_TAKE_CARRIED: Record<LongTakeContinuity, number> = { visual: 22, hard: 39 }
 
-function longTakeDeliveredSeconds(parts: number, continuity: LongTakeContinuity, seconds: LongTakePartSeconds): number {
-  const frames = LONG_TAKE_FIRST_FRAMES[seconds] + (parts - 1) * (LONG_TAKE_LATER_FRAMES[seconds][continuity] - LONG_TAKE_CARRIED[continuity])
+const PART_CUT_LABEL: Record<PartCut, string> = { continue: 'המשך', cut: 'חיתוך', cutback: 'חזרה לרחב' }
+
+// Mirrors backend long_take_wide: part 1 is wide, a cut leaves it, continue keeps it, a cut back returns.
+function longTakeWide(cuts: PartCut[]): boolean {
+  return cuts.reduce((wide, cut, index) => cut === 'cutback' ? true : cut === 'cut' && index > 0 ? false : wide, true)
+}
+
+function longTakeDeliveredSeconds(parts: number, continuity: LongTakeContinuity, seconds: LongTakePartSeconds, cuts: PartCut[] = []): number {
+  // a cut part (issue #91) carries nothing, so it delivers a first part's full length
+  let frames = LONG_TAKE_FIRST_FRAMES[seconds]
+  for (let index = 1; index < parts; index++) frames += (cuts[index] ?? 'continue') === 'continue' ? LONG_TAKE_LATER_FRAMES[seconds][continuity] - LONG_TAKE_CARRIED[continuity] : LONG_TAKE_FIRST_FRAMES[seconds]
   return Math.round(frames / 24 * 1000) / 1000
 }
 // Frames each long-take part renders (backend LONG_TAKE_PART_FRAMES, later parts; Hard picture 5 s parts 158).
@@ -2860,7 +2883,7 @@ function skinSetupParts(job: { workflow_variant?: string; mode?: string; skin_op
   const tier = job.workflow_variant || 'skin_god'
   const reference = job.mode === 'reference'
   const model = options.model === 'base' ? `Model: H3 ${reference ? 'Ref2VA' : 'FL2VA'} (no Singularity)`
-    : `Model: Singularity ${options.model === 'full' ? '34GB' : '21GB'}`
+    : options.model === 'prism' ? 'Model: PRISM (no LoRA, beta57)' : `Model: Singularity ${options.model === 'full' ? '34GB' : '21GB'}`
   const people = options.people_strength ?? 1
   if (tier === 'skin_app') {
     return [model, 'Speed LoRA: app Turbo v4', `Realism LoRA: ${people > 0 ? `People ${people}` : 'none'}`, `Sampler: app Turbo flow, ${job.steps ?? 8} steps`, 'Not Fused']
@@ -2875,9 +2898,11 @@ function skinSetupParts(job: { workflow_variant?: string; mode?: string; skin_op
   const sampler = options.flow === 'pika' ? `Sampler: Pika, ${job.steps ?? 6} steps`
     : `Sampler: T8 Dual-Clock ${options.scheduler || 'beta'}, ${job.steps ?? 8} steps${shift}${tail}`
   const roles = Array.isArray(options.ref_roles) ? options.ref_roles : []
+  const cutList = Array.isArray(options.part_cuts) ? options.part_cuts : []
+  const cuts = cutList.some(cut => cut !== 'continue') ? [`Cuts: ${cutList.map((cut, index) => cut === 'continue' ? '' : `part ${index + 1} ${cut === 'cutback' ? 'back to the wide' : 'cut'}`).filter(Boolean).join(', ')}`] : []
   const pictures = roles.some(role => role !== 'full') ? [`Pictures: ${roles.map((role, index) => `${index + 1} ${role}`).join(', ')}`] : []
   const longTake = (options.parts ?? 1) > 1 ? [`Long take: ${options.parts} × ${options.part_seconds ?? LONG_TAKE_PART_SECONDS} s (Context-Loop${options.continuity === 'hard' ? ', Hard picture' : ''}${(options.part_seconds ?? LONG_TAKE_PART_SECONDS) >= 7 ? ', memory nodes' : ''})`] : []
-  return [model, `Speed LoRA: ${speed ? `${speed} ${options.speed_strength ?? 1}` : 'none'}`, `Realism LoRA: ${realism}`, sampler, ...longTake, ...pictures, 'Not Fused']
+  return [model, `Speed LoRA: ${speed ? `${speed} ${options.speed_strength ?? 1}` : 'none'}`, `Realism LoRA: ${realism}`, sampler, ...longTake, ...cuts, ...pictures, 'Not Fused']
 }
 
 // Mirrors long_take_parts() in backend/workflows.py: '---' lines separate parts; without them, blank lines do.
