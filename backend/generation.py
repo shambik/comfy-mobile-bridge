@@ -106,13 +106,24 @@ SKIN_OPTION_RANGES = {
     "shift_video": (1.0, 30.0), "shift_audio": (1.0, 30.0), "tail_steps": (0, 4),
 }
 SKIN_SIZES = {
-    # Issue #95: 0.8 MP is only for 15 s long-take parts (lab r15x2_08mp_v2 at 1184x672: 2 x 15 s in 32 min, no spill;
-    # 15 s parts at 1 MP spilled in step 1).
+    # Issue #95: 0.8 MP came in for 15 s long-take parts (lab r15x2_08mp_v2 at 1184x672: 2 x 15 s in 32 min, no spill;
+    # 15 s parts at 1 MP spilled in step 1). Issue #97: single jobs may use it too.
     0.8: {"9:16": (672, 1184), "16:9": (1184, 672)},
     1.0: {"9:16": (768, 1344), "16:9": (1344, 768)},
     1.5: {"9:16": (928, 1632), "16:9": (1632, 928)},
 }
-SKIN_DURATION_RANGE = (2.0, 7.0)
+SKIN_DURATION_RANGE = (2.0, 7.0)   # Pika keeps this (measured at 1.5 MP only)
+# Issue #97 (user 2026-12-01: "1.5 MP should be 7 s, but lower MP can do more"): the longest single Singularity job per
+# size, from the measured long-take parts (one H3 pass each, with the memory nodes): 7 s at 1.5 MP (10 s at 1.5 MP
+# spilled, issue #84), 10 s at 1 MP (issue #84), 15 s at 0.8 MP (15 s at 1 MP spilled in step 1, issue #95).
+SKIN_MAX_SECONDS = {1.5: 7.0, 1.0: 10.0, 0.8: 15.0}
+# Single jobs longer than this get the memory nodes, as long-take parts of 7 s or more do (issue #84).
+SKIN_MEMORY_NODES_OVER_SECONDS = 7.0
+
+
+def single_job_needs_memory_nodes(pika: bool, parts: int, duration: float) -> bool:
+    """Issue #97: a single (non-long-take) Singularity job over 7 s runs with the memory nodes (Pika stays <= 7 s)."""
+    return not pika and parts <= 1 and float(duration) > SKIN_MEMORY_NODES_OVER_SECONDS
 # Pika H3 Flex: H3's own pruned base + the matching Pika LoRA, Pika's fixed 6 knots. Tested at 1.5 MP in
 # text, opening frame, first + last, lip-sync and reference; closing frame was not tested, so it is refused.
 PIKA_STEPS_FIXED = 6
@@ -338,7 +349,7 @@ def _normalize_singularity(mode, steps, encoder, turbo_profile, megapixels, aspe
     except (TypeError, ValueError):
         raise ValueError("Megapixels must be a number") from None
     if size_megapixels not in SKIN_SIZES:
-        raise ValueError("The Singularity skin engine runs at 1.0 or 1.5 megapixels (0.8 for 15 s long-take parts)")
+        raise ValueError("The Singularity skin engine runs at 0.8, 1.0 or 1.5 megapixels")
     aspect = aspect_ratio or "9:16"
     if aspect not in SKIN_SIZES[size_megapixels]:
         raise ValueError("The Singularity skin engine was tested at 9:16 and 16:9 only")

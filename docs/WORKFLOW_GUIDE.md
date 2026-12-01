@@ -707,7 +707,8 @@ Only faces and voices you have the right to use: your own, invented characters, 
 Ported from the H3 skin lab (October 2026). Each job is a single shot; none of these work in connected jobs.
 
 **Singularity** (engine `singularity`, realistic skin): Prompt Mastery's model on the T8 Dual-Clock sampler, or on the
-app's Turbo v4 graph (tier App flow). 2-7 s, 1.0 or 1.5 MP, 9:16 or 16:9, 4-16 steps (default 8), Sage or standard
+app's Turbo v4 graph (tier App flow). 0.8, 1.0 or 1.5 MP; up to 7 s at 1.5 MP, 10 s at 1 MP, 15 s at 0.8 MP (issue #97,
+the measured long-take part lengths; over 7 s the memory nodes are added), 9:16 or 16:9, 4-16 steps (default 8), Sage or standard
 attention, native encoder. The tiers pick the LoRAs: God (People + Turbo v4), Balanced (People + Ref2V 8-step), Max
 (Ref2V 8-step), App flow (People on the Turbo v4 graph, no reference). Well tested: reference (about 40 jobs) and
 lip-sync (8 jobs, keepers `cef0958e`, `d8dd0490`). Until 2026-11-05 every Singularity reference job ran without its
