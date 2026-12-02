@@ -1027,10 +1027,11 @@ function App() {
   }, [findQuery, jobs])
 
   useEffect(() => {
-    if (!foundJobs || findScrolledRef.current || !new URLSearchParams(window.location.search).get('find')) return
+    // The results section mounts only once history has loaded, so wait for both before the one jump a ?find= link makes.
+    if (!foundJobs || findScrolledRef.current || !resultsSectionRef.current || !new URLSearchParams(window.location.search).get('find')) return
     findScrolledRef.current = true
     window.setTimeout(() => resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100)
-  }, [foundJobs])
+  }, [foundJobs, jobs])
 
   useEffect(() => {
     if (csrf) return
