@@ -625,10 +625,9 @@ function VideoVaultPage({ csrf, askConfirm }: { csrf: string; askConfirm: (reque
   // Issue #98: find saved videos by ID (8 characters are enough) or words of the name; a ?vault= link fills it.
   const [vaultFind, setVaultFind] = useState(() => { try { return new URLSearchParams(window.location.search).get('vault') || '' } catch { return '' } })
   const vaultTokens = vaultFind.trim().toLowerCase().split(/[\s,;]+/).map(token => token.replace(/^[`'"(]+|[`'").]+$/g, '')).filter(Boolean)
-  const vaultIdTokens = vaultTokens.filter(token => /^[0-9a-f]{6,}$/.test(token) && /\d/.test(token))
-  const vaultWords = vaultTokens.filter(token => !vaultIdTokens.includes(token))
-  const shownItems = vaultTokens.length ? items.filter(item => vaultIdTokens.some(token => item.id.toLowerCase().startsWith(token))
-    || (vaultWords.length > 0 && vaultWords.every(word => item.original_name.toLowerCase().includes(word)))) : items
+  // Any piece anywhere in the ID or the name; videos matching more pieces come first.
+  const vaultHits = (item: VideoVaultItem) => vaultTokens.filter(token => `${item.id} ${item.original_name}`.toLowerCase().includes(token)).length
+  const shownItems = vaultTokens.length ? items.filter(item => vaultHits(item) > 0).sort((a, b) => vaultHits(b) - vaultHits(a)) : items
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
@@ -739,7 +738,7 @@ function VideoVaultPage({ csrf, askConfirm }: { csrf: string; askConfirm: (reque
       <label><Search size={16} /><input type="search" dir="auto" value={vaultFind} onChange={event => {
         setVaultFind(event.target.value)
         try { const url = new URL(window.location.href); if (event.target.value.trim()) url.searchParams.set('vault', event.target.value.trim()); else url.searchParams.delete('vault'); window.history.replaceState(null, '', url.toString()) } catch { /* optional */ }
-      }} placeholder="Find: vault ID (8 characters) or words of the name" aria-label="Find saved videos" /></label>
+      }} placeholder="Find: any part of an ID or the name" aria-label="Find saved videos" /></label>
       {!!vaultFind && <button type="button" onClick={() => { setVaultFind(''); try { const url = new URL(window.location.href); url.searchParams.delete('vault'); window.history.replaceState(null, '', url.toString()) } catch { /* optional */ } }} aria-label="Clear search"><X size={15} /></button>}
     </div>
     {error && <div className="video-vault-error" role="alert">{error}</div>}
@@ -1397,11 +1396,12 @@ function App() {
   // Mount history progressively so mobile browsers do not create every video
   // element at once. All records remain loaded for counts and bulk actions.
   // While searching (issue #98) the tree shows the matches from the whole job table, in every project.
-  const findSequences = findQuery ? sequenceHistory.filter(sequence => findQuery.toLowerCase().split(/[\s,;]+/).some(token => token.length >= 6 && sequence.id.startsWith(token))) : []
+  const findPieces = findQuery.toLowerCase().split(/[\s,;]+/).map(token => token.replace(/^[`'"(\[<]+|[`'")\]>]+$/g, '')).filter(token => token.length > 1)
+  const findSequences = findPieces.length ? sequenceHistory.filter(sequence => findPieces.some(piece => `${sequence.id} ${sequence.title}`.toLowerCase().includes(piece))) : []
   const foundResultAssets: ResultAsset[] = [
     ...(foundJobs || []).filter(job => !['queued', 'starting', 'running', 'verifying'].includes(job.status)).map(job => ({ kind: 'job' as const, id: job.id, created_at: job.created_at, job })),
     ...findSequences.map(sequence => ({ kind: 'sequence' as const, id: sequence.id, created_at: sequence.created_at, sequence })),
-  ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+  ]  // server order: most matching pieces first, then newest
   const foundActiveCount = (foundJobs || []).filter(job => ['queued', 'starting', 'running', 'verifying'].includes(job.status)).length
   const displayedResultAssets = findQuery ? foundResultAssets : visibleResultAssets
   // Bulk delete also needs to cover failed and canceled history entries. Only
@@ -2504,7 +2504,7 @@ function App() {
       <div className="section-heading"><div><span>תוצאות</span><h2>הסרטונים האחרונים</h2></div><div className="section-heading-actions"><span className="selection-hint">{bulkMode ? 'בחר נכסים להעברה או מחיקה' : 'בחר לפי סדר לחיבור'}</span>{!bulkMode && <button type="button" className="bulk-mode-toggle" onClick={() => setPostSheet({ operation: 'upscale' })}><Upload size={14} /> עיבוד וידאו חיצוני</button>}{!bulkMode && <button type="button" className="bulk-mode-toggle" onClick={() => setSwapSheet({})}><Users size={14} /> החלפת דמות</button>}{!bulkMode && <button type="button" className="bulk-mode-toggle" onClick={() => setEditSheet({})}><Wand2 size={14} /> עריכת וידאו</button>}{!bulkMode && <button type="button" className="bulk-mode-toggle" onClick={toggleBulkMode}><Check size={14} /> בחירה מרובה</button>}</div></div>
       <MainSectionError message={mainErrors.library} onDismiss={() => clearMainError('library')} />
       <div className="results-find">
-        <label><Search size={16} /><input type="search" dir="auto" value={findText} onChange={event => setFindText(event.target.value)} placeholder="חיפוש: מזהה עבודה (8 תווים), שם קובץ או מילים" aria-label="Find results" /></label>
+        <label><Search size={16} /><input type="search" dir="auto" value={findText} onChange={event => setFindText(event.target.value)} placeholder="חיפוש: כל חלק ממזהה, שם קובץ, תיקייה או מילים" aria-label="Find results" /></label>
         {!!findText && <button type="button" onClick={() => setFindText('')} aria-label="Clear search"><X size={15} /></button>}
         {!!findQuery && <span className="results-find-count" role="status">{findLoading && foundJobs === null ? 'מחפש…' : `${foundResultAssets.length} נמצאו${foundActiveCount ? ` · ${foundActiveCount} בתור או רצים למעלה` : ''}`}</span>}
       </div>

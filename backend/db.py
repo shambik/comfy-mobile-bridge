@@ -479,51 +479,51 @@ def list_jobs(
 
 FIND_LIMIT = 200
 _FIND_FILE = re.compile(r"h3_bridge_([0-9a-f]{6,32})", re.IGNORECASE)
-_FIND_ID = re.compile(r"[0-9a-f]{6,32}")
 
 
-def find_terms(text: str) -> tuple[list[str], list[str]]:
-    """Split a search box entry into job-ID prefixes and words (issue #98).
-
-    A token is an ID when it is 6+ hex characters with at least one digit (an 8-character prefix as Claude sends it,
-    or a whole ID) or an output file name ``h3_bridge_<id>_00001_.mp4``; everything else is a word of the title/prompt.
-    """
-    ids: list[str] = []
-    words: list[str] = []
+def find_terms(text: str) -> list[str]:
+    """Split a search box entry into pieces (issue #98): an output file name ``h3_bridge_<id>_00001_.mp4`` becomes its
+    ID, quotes and brackets are dropped, one-character pieces are ignored unless they are the whole search."""
+    pieces: list[str] = []
     for token in re.split(r"[\s,;]+", (text or "").strip()):
-        if not token:
-            continue
         found = _FIND_FILE.search(token)
-        cleaned = token.lower().strip("\"'`()[]<>.")
-        if found:
-            ids.append(found.group(1).lower())
-        elif _FIND_ID.fullmatch(cleaned) and any(ch.isdigit() for ch in cleaned):
-            ids.append(cleaned)
-        else:
-            words.append(token)
-    return list(dict.fromkeys(ids))[:50], words[:12]
+        cleaned = found.group(1) if found else token.strip("\"'`()[]<>")
+        if cleaned:
+            pieces.append(cleaned.lower())
+    if len(pieces) > 1:
+        pieces = [piece for piece in pieces if len(piece) > 1]
+    return list(dict.fromkeys(pieces))[:30]
 
 
 def find_jobs(text: str) -> list[dict]:
-    """Jobs whose ID starts with any given prefix, or whose prompt holds every given word (newest first)."""
-    ids, words = find_terms(text)
-    clauses: list[str] = []
-    params: list[object] = []
-    if ids:
-        clauses.append("(" + " OR ".join("id LIKE ?" for _ in ids) + ")")
-        params.extend(f"{prefix}%" for prefix in ids)
-    if words:
-        escaped = [word.replace("!", "!!").replace("%", "!%").replace("_", "!_") for word in words]
-        clauses.append("(" + " AND ".join("prompt LIKE ? ESCAPE '!'" for _ in words) + ")")
-        params.extend(f"%{word}%" for word in escaped)
-    if not clauses:
+    """Jobs where any piece appears anywhere in the ID, the title/prompt, the output file name or the project and
+    folder name; jobs matching more pieces come first, then the newest."""
+    pieces = find_terms(text)
+    if not pieces:
         return []
     with connect() as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        library = {"asset_assignments", "asset_projects", "asset_folders"} <= tables
+        fields = ["j.id", "j.prompt", "COALESCE(j.output_path, '')"]
+        joins = ""
+        if library:
+            fields += ["COALESCE(p.name, '')", "COALESCE(f.name, '')", "COALESCE(a.filename, '')"]
+            joins = """
+              LEFT JOIN asset_assignments a ON a.source_type = 'job' AND a.source_id = j.id
+              LEFT JOIN asset_projects p ON p.id = a.project_id
+              LEFT JOIN asset_folders f ON f.id = a.folder_id"""
+        haystack = " || ' ' || ".join(fields)
+        hits = " + ".join(f"(({haystack}) LIKE ? ESCAPE '!')" for _ in pieces)
+        params = [f"%{piece.replace('!', '!!').replace('%', '!%').replace('_', '!_')}%" for piece in pieces]
         rows = db.execute(f"""
-          SELECT * FROM jobs WHERE sequence_id IS NULL AND ({' OR '.join(clauses)})
-          ORDER BY COALESCE(finished_at, created_at) DESC, created_at DESC LIMIT ?
+          SELECT * FROM (SELECT j.*, ({hits}) AS find_hits FROM jobs j {joins} WHERE j.sequence_id IS NULL)
+          WHERE find_hits > 0
+          ORDER BY find_hits DESC, COALESCE(finished_at, created_at) DESC, created_at DESC LIMIT ?
         """, (*params, FIND_LIMIT)).fetchall()
-    return [row_dict(row) for row in rows]
+    jobs = [row_dict(row) for row in rows]
+    for job in jobs:
+        job.pop("find_hits", None)
+    return jobs
 
 
 def count_jobs(*, include_sequence_children: bool = False, statuses: set[str] | None = None) -> int:

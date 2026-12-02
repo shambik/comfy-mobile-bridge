@@ -8,23 +8,20 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import backend.db as db_module
+import backend.library as library
 from backend.db import find_terms
 from backend.main import app, worker
 
 
 class FindTermsTests(unittest.TestCase):
-    def test_ids_file_names_and_words(self):
-        ids, words = find_terms("b2b42b20, h3_bridge_36b96028019540ceb58252f89ca830c9_00001_.mp4 embroidered forest")
-        self.assertEqual(ids, ["b2b42b20", "36b96028019540ceb58252f89ca830c9"])
-        self.assertEqual(words, ["embroidered", "forest"])
+    def test_pieces_and_file_names(self):
+        self.assertEqual(find_terms("b2b42b20, h3_bridge_36b96028019540ceb58252f89ca830c9_00001_.mp4 Embroidered"),
+                         ["b2b42b20", "36b96028019540ceb58252f89ca830c9", "embroidered"])
 
-    def test_hex_words_without_digits_stay_words(self):
-        # "dabce" and "facade" are hex letters only: treat them as words, not IDs.
-        self.assertEqual(find_terms("dabce facade"), ([], ["dabce", "facade"]))
-
-    def test_short_or_quoted_tokens(self):
-        self.assertEqual(find_terms("`02d08506` 3d76"), (["02d08506"], ["3d76"]))
-        self.assertEqual(find_terms("   "), ([], []))
+    def test_quotes_and_one_letter_pieces(self):
+        self.assertEqual(find_terms("`02d08506` 3d76 a"), ["02d08506", "3d76"])
+        self.assertEqual(find_terms("_"), ["_"])
+        self.assertEqual(find_terms("   "), [])
 
 
 class FindApiTests(unittest.TestCase):
@@ -64,18 +61,33 @@ class FindApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return [job["id"] for job in response.json()["jobs"]]
 
-    def test_finds_by_id_prefix_beyond_the_loaded_page(self):
-        # ?limit=1 would show one job; the search still finds any of them by its 8-character prefix.
+    def test_finds_by_any_part_of_the_id(self):
         prefixes = " ".join(job_id[:8] for job_id in self.ids[:2])
         self.assertEqual(set(self.find(prefixes)), set(self.ids[:2]))
+        self.assertIn(self.ids[1], self.find(self.ids[1][10:17]))
 
     def test_finds_by_output_file_name(self):
         self.assertEqual(self.find(f"h3_bridge_{self.ids[1]}_00001_.mp4"), [self.ids[1]])
 
-    def test_words_must_all_match(self):
-        self.assertEqual(self.find("embroidered singer"), [self.ids[1]])
+    def test_more_matching_pieces_come_first(self):
+        self.assertEqual(self.find("embroidered singer")[0], self.ids[1])
         self.assertEqual(set(self.find("forest")), {self.ids[0], self.ids[2]})
-        self.assertEqual(self.find("embroidered forest"), [])
+        found = self.find("calm forest")
+        self.assertEqual(found[0], self.ids[0])
+        self.assertEqual(set(found), {self.ids[0], self.ids[2]})
+
+    def test_finds_by_project_and_folder_name(self):
+        library.init_library_db()
+        connection = sqlite3.connect(self.path)
+        try:
+            connection.execute("INSERT INTO asset_projects VALUES ('p1', 'Kage no Yaiba', 'x', 'x')")
+            connection.execute("INSERT INTO asset_folders VALUES ('f1', 'p1', 'Our God baseline', 'x', 'x')")
+            connection.execute("INSERT INTO asset_assignments VALUES ('job', ?, 'p1', 'f1', NULL, 'x', 'x')", (self.ids[2],))
+            connection.commit()
+        finally:
+            connection.close()
+        self.assertEqual(self.find("yaiba"), [self.ids[2]])
+        self.assertEqual(self.find("baseline"), [self.ids[2]])
 
     def test_like_wildcards_are_literal(self):
         self.assertEqual(self.find("100%"), [self.ids[2]])
