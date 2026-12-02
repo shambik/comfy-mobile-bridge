@@ -496,8 +496,9 @@ def find_terms(text: str) -> list[str]:
 
 
 def find_jobs(text: str) -> list[dict]:
-    """Jobs where any piece appears anywhere in the ID, the title/prompt, the output file name or the project and
-    folder name; jobs matching more pieces come first, then the newest."""
+    """Jobs where the pieces appear anywhere in the ID, the title/prompt, the output file name or the project and
+    folder name, newest first. Only the jobs matching the MOST pieces are returned: words narrow the search ("sound
+    fix" = jobs with both words), while several pasted IDs still all show (each job matches one of them)."""
     pieces = find_terms(text)
     if not pieces:
         return []
@@ -520,7 +521,8 @@ def find_jobs(text: str) -> list[dict]:
           WHERE find_hits > 0
           ORDER BY find_hits DESC, COALESCE(finished_at, created_at) DESC, created_at DESC LIMIT ?
         """, (*params, FIND_LIMIT)).fetchall()
-    jobs = [row_dict(row) for row in rows]
+    best = rows[0]["find_hits"] if rows else 0
+    jobs = [row_dict(row) for row in rows if row["find_hits"] == best]
     for job in jobs:
         job.pop("find_hits", None)
     return jobs

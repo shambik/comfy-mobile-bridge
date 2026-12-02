@@ -69,12 +69,12 @@ class FindApiTests(unittest.TestCase):
     def test_finds_by_output_file_name(self):
         self.assertEqual(self.find(f"h3_bridge_{self.ids[1]}_00001_.mp4"), [self.ids[1]])
 
-    def test_more_matching_pieces_come_first(self):
-        self.assertEqual(self.find("embroidered singer")[0], self.ids[1])
+    def test_words_narrow_to_the_best_matches(self):
+        # user 2026-12-02: "sound fix" returned 200 jobs - only jobs matching the most pieces are shown
+        self.assertEqual(self.find("embroidered singer"), [self.ids[1]])
         self.assertEqual(set(self.find("forest")), {self.ids[0], self.ids[2]})
-        found = self.find("calm forest")
-        self.assertEqual(found[0], self.ids[0])
-        self.assertEqual(set(found), {self.ids[0], self.ids[2]})
+        self.assertEqual(self.find("calm forest"), [self.ids[0]])
+        self.assertEqual(set(self.find("calm embroidered")), {self.ids[0], self.ids[1]})  # no job has both: best = 1
 
     def test_finds_by_project_and_folder_name(self):
         library.init_library_db()

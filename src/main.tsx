@@ -625,9 +625,11 @@ function VideoVaultPage({ csrf, askConfirm }: { csrf: string; askConfirm: (reque
   // Issue #98: find saved videos by ID (8 characters are enough) or words of the name; a ?vault= link fills it.
   const [vaultFind, setVaultFind] = useState(() => { try { return new URLSearchParams(window.location.search).get('vault') || '' } catch { return '' } })
   const vaultTokens = vaultFind.trim().toLowerCase().split(/[\s,;]+/).map(token => token.replace(/^[`'"(]+|[`'").]+$/g, '')).filter(Boolean)
-  // Any piece anywhere in the ID or the name; videos matching more pieces come first.
+  // Any piece anywhere in the ID or the name.
   const vaultHits = (item: VideoVaultItem) => vaultTokens.filter(token => `${item.id} ${item.original_name}`.toLowerCase().includes(token)).length
-  const shownItems = vaultTokens.length ? items.filter(item => vaultHits(item) > 0).sort((a, b) => vaultHits(b) - vaultHits(a)) : items
+  // Only the videos matching the most pieces: words narrow the search, several pasted IDs still all show.
+  const vaultBest = vaultTokens.length ? Math.max(0, ...items.map(vaultHits)) : 0
+  const shownItems = vaultTokens.length ? items.filter(item => vaultBest > 0 && vaultHits(item) === vaultBest) : items
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
