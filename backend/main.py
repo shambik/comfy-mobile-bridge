@@ -37,7 +37,7 @@ from .config import (OMNI_FILES, PIKA_FILES, PIKA_TURBO4_FILES, PIKA_REF2VA_LORA
                      AUDIOLOCK_NODE_DIR, MANAGED_SKILLS, PRODUCTIONS,
                      REF2VA_MODEL, REF2VA_TURBO_LORA, REFERENCE_10S_MARKER, ROOT, STATE,
                      SPECTRUM_NODE_DIR, SPECTRUM_NODE_VERSION, TURBO_LORAS, visual_enhancer_ready)
-from .db import (connect, count_jobs, get_job, get_sequence, init_db, jobs_revision, list_jobs,
+from .db import (connect, count_jobs, find_jobs, get_job, get_sequence, init_db, jobs_revision, list_jobs,
                  list_sequences, next_position, now_iso)
 from .generation import (LONG_TAKE_PART_SECONDS, LONG_TAKE_PROMPT_LIMIT, LTX_DURATION_RANGE, LTX_REFERENCE_MAX_DURATION,
                          OMNI_DURATION_RANGE, PIKA_TURBO4_MAX_DURATION, SKIN_DURATION_RANGE,
@@ -1038,7 +1038,17 @@ async def jobs(
     status: str | None = None,
     include_library: bool = True,
     include_sequences: bool = True,
+    find: str | None = None,
 ):
+    if find is not None:
+        # Issue #98: the results search box (and ?find= links) look through every job, not only the loaded page.
+        found: dict[str, Any] = {"jobs": [job_list_view(job) for job in find_jobs(find[:2000])], "find": find[:2000],
+                                "revision": jobs_revision(), **public_health()}
+        if include_sequences:
+            found["sequences"] = list_sequences()
+        if include_library:
+            found["library"] = list_library()
+        return found
     allowed_statuses = {"queued", "starting", "running", "verifying", "completed", "failed", "canceled"}
     requested_statuses = {
         value.strip() for value in (status or "").split(",") if value.strip()

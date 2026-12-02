@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import statistics
 from contextlib import contextmanager
@@ -474,6 +475,55 @@ def list_jobs(
           {limit_clause}
         """, tuple(params)).fetchall()
     return [row_dict(r) for r in rows]
+
+
+FIND_LIMIT = 200
+_FIND_FILE = re.compile(r"h3_bridge_([0-9a-f]{6,32})", re.IGNORECASE)
+_FIND_ID = re.compile(r"[0-9a-f]{6,32}")
+
+
+def find_terms(text: str) -> tuple[list[str], list[str]]:
+    """Split a search box entry into job-ID prefixes and words (issue #98).
+
+    A token is an ID when it is 6+ hex characters with at least one digit (an 8-character prefix as Claude sends it,
+    or a whole ID) or an output file name ``h3_bridge_<id>_00001_.mp4``; everything else is a word of the title/prompt.
+    """
+    ids: list[str] = []
+    words: list[str] = []
+    for token in re.split(r"[\s,;]+", (text or "").strip()):
+        if not token:
+            continue
+        found = _FIND_FILE.search(token)
+        cleaned = token.lower().strip("\"'`()[]<>.")
+        if found:
+            ids.append(found.group(1).lower())
+        elif _FIND_ID.fullmatch(cleaned) and any(ch.isdigit() for ch in cleaned):
+            ids.append(cleaned)
+        else:
+            words.append(token)
+    return list(dict.fromkeys(ids))[:50], words[:12]
+
+
+def find_jobs(text: str) -> list[dict]:
+    """Jobs whose ID starts with any given prefix, or whose prompt holds every given word (newest first)."""
+    ids, words = find_terms(text)
+    clauses: list[str] = []
+    params: list[object] = []
+    if ids:
+        clauses.append("(" + " OR ".join("id LIKE ?" for _ in ids) + ")")
+        params.extend(f"{prefix}%" for prefix in ids)
+    if words:
+        escaped = [word.replace("!", "!!").replace("%", "!%").replace("_", "!_") for word in words]
+        clauses.append("(" + " AND ".join("prompt LIKE ? ESCAPE '!'" for _ in words) + ")")
+        params.extend(f"%{word}%" for word in escaped)
+    if not clauses:
+        return []
+    with connect() as db:
+        rows = db.execute(f"""
+          SELECT * FROM jobs WHERE sequence_id IS NULL AND ({' OR '.join(clauses)})
+          ORDER BY COALESCE(finished_at, created_at) DESC, created_at DESC LIMIT ?
+        """, (*params, FIND_LIMIT)).fetchall()
+    return [row_dict(row) for row in rows]
 
 
 def count_jobs(*, include_sequence_children: bool = False, statuses: set[str] | None = None) -> int:
