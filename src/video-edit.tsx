@@ -200,10 +200,10 @@ export function VideoEditSheet({ job, csrf, onClose, onQueued }: {
       {task === 'words' && <>
         {frameUrl && <div className="words-face-picker">
           <span>הקש על הפנים של מי שמדבר (אם יש יותר מאדם אחד)</span>
-          <div className="words-face-frame">
+          <div className="words-face-frame"><div className="words-face-box">
             <video src={frameUrl} muted playsInline preload="auto" onClick={tapFace} />
             {facePoint && <i style={{ left: `${facePoint.x * 100}%`, top: `${facePoint.y * 100}%` }} />}
-          </div>
+          </div></div>
         </div>}
         <div className="post-sheet-options post-sheet-sizes" role="radiogroup" aria-label="מי">
           {PEOPLE.map(item => <button key={item.id} type="button" role="radio" aria-checked={person === item.id}
