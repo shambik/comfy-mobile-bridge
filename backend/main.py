@@ -3447,6 +3447,9 @@ async def edit_video(request: Request, task: str = Form(...), size: str = Form("
                      prompt: str = Form(""), style: str = Form(""), face: str = Form(""),
                      character: str = Form(""), action: str = Form(""), place: str = Form(""),
                      character_id: str = Form(""),
+                     line: str = Form(""), line_start: float = Form(0.0), who: str = Form(""),
+                     person: str = Form(""), strength: str = Form(""),
+                     face_x: float | None = Form(None), face_y: float | None = Form(None),
                      source_job_id: str | None = Form(None), video: UploadFile | None = File(None),
                      photos: list[UploadFile] = File(default=[])):
     """Edit a finished video (source_job_id) or an uploaded one with an H3 edit LoRA (issue #54), as a post job.
@@ -3503,7 +3506,9 @@ async def edit_video(request: Request, task: str = Form(...), size: str = Form("
         try:
             probe = await asyncio.to_thread(probe_video, source_path)
             options = plan_edit(probe, task, size, seconds, prompt, style, face,
-                                len(photos) + (1 if library_image else 0), character, action, place)
+                                len(photos) + (1 if library_image else 0), character, action, place,
+                                line=line, line_start=line_start, who=who, person=person, strength=strength,
+                                face_x=face_x, face_y=face_y)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         for photo in photos:
