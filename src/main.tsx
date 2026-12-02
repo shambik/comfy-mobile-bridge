@@ -16,7 +16,7 @@ type Engine = 'turbo' | 'standard' | 'spectrum' | 'fused_sla' | 'ltx' | 'singula
 type LtxRecipe = 'app' | 'official'
 type PikaSpeed = 'direct' | 'turbo4'
 type SkinTier = 'skin_god' | 'skin_balanced' | 'skin_max' | 'skin_app'
-type SkinMegapixels = 0.8 | 1 | 1.5   // 0.8: 15 s long-take parts only (issue #95)
+type SkinMegapixels = 0.8 | 1 | 1.5   // 0.8: 15 s long-take parts (issue #95) and single jobs up to 15 s (issue #97)
 type OmniMegapixels = 0.6 | 1 | 1.5
 type LongTakeContinuity = 'visual' | 'hard'
 type SkinOptions = { model: 'pruned' | 'full' | 'base' | 'prism'; speed_lora: 'tier' | 'ema600' | 'ref8' | 'ref_v01' | 'pika' | 'none'; flow?: 't8' | 'pika'; ref_size?: 'max' | 'match'; speed_strength: number; people_strength: number; shift_video: number; shift_audio: number; scheduler: 'beta' | 'beta57' | 'native_flow'; tail_steps: number; parts?: LongTakeParts; continuity?: LongTakeContinuity; part_seconds?: LongTakePartSeconds; ref_roles?: ReferenceRole[]; ref_crops?: (ReferenceCrop | null)[]; part_cuts?: PartCut[] }
@@ -248,7 +248,7 @@ function readPreferences(): Preferences {
       fusedSlaSteps: Number.isInteger(saved.fusedSlaSteps) && saved.fusedSlaSteps! >= 4 && saved.fusedSlaSteps! <= 8 ? saved.fusedSlaSteps! : 4,
       fusedWorkflow: saved.fusedWorkflow === 'i2v_fl2v' || saved.fusedWorkflow === 'ref2va' || saved.fusedWorkflow === 'ref2va_multiref' || saved.fusedWorkflow === 'derope' || saved.fusedWorkflow === 'dyrope' ? saved.fusedWorkflow : 'direct',
       skinTier: isSkinTier(saved.skinTier) ? saved.skinTier : 'skin_god',
-      skinMegapixels: saved.skinMegapixels === 1.5 ? 1.5 : 1,
+      skinMegapixels: saved.skinMegapixels === 1.5 ? 1.5 : saved.skinMegapixels === 0.8 ? 0.8 : 1,
       skinSteps: Number.isInteger(saved.skinSteps) && saved.skinSteps! >= 4 && saved.skinSteps! <= 16 ? saved.skinSteps! : 8,
       skinOptions: { ...SKIN_OPTION_DEFAULTS, ...(saved.skinOptions || {}) },
       standardSteps: Number.isInteger(saved.standardSteps) && saved.standardSteps! >= 8 && saved.standardSteps! <= 30 ? saved.standardSteps! : 20,
@@ -1310,9 +1310,11 @@ function App() {
   const longTakeAllowed = effectiveEngine === 'singularity' && LONG_TAKE_MODES.includes(mode) && effectiveSkinTier !== 'skin_app'
   const longTakeParts: LongTakeParts = longTakeAllowed ? (preferences.skinOptions.parts ?? 1) : 1
   const longTakePartSeconds: LongTakePartSeconds = preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS
-  // Issue #95: a long take of 15 s parts runs at 0.8 MP with Hard picture (the lab run); 0.8 MP is for nothing else.
+  // Issue #95: a long take of 15 s parts runs at 0.8 MP with Hard picture (the lab run), and other long takes do not
+  // use 0.8 MP. Issue #97: a single job may run at 0.8 MP (up to 15 s).
   const longTake15 = longTakeParts > 1 && longTakePartSeconds === 15
-  const skinMegapixels: SkinMegapixels = longTake15 ? 0.8 : preferences.skinMegapixels === 0.8 ? 1 : preferences.skinMegapixels
+  const skinMegapixels: SkinMegapixels = longTake15 ? 0.8 : longTakeParts > 1 && preferences.skinMegapixels === 0.8 ? 1 : preferences.skinMegapixels
+  const skinMaxSeconds = SKIN_MAX_SECONDS[skinMegapixels]
   const longTakeContinuity: LongTakeContinuity = longTake15 ? 'hard' : preferences.skinOptions.continuity ?? 'visual'
   const referenceRolesUsed = mode === 'reference' && effectiveEngine === 'singularity' && referenceImages.length > 0 && (referenceRoles.some(role => role !== 'full') || referenceCrops.some(Boolean))
   const longTakeCuts: PartCut[] = Array.from({ length: longTakeParts }, (_, index) => index === 0 ? 'continue' : (preferences.skinOptions.part_cuts?.[index] ?? 'continue'))
@@ -1648,7 +1650,7 @@ function App() {
         // Issue #93: a Singularity rerun brings back its own options (model, sampler, long-take parts, cuts), size and
         // steps; the picture roles come back with the pictures below.
         skinOptions: jobEngine === 'singularity' ? rerunSkinOptions(job.skin_options_json) : current.skinOptions,
-        skinMegapixels: jobEngine === 'singularity' ? (job.megapixels !== undefined && job.megapixels > 1 ? 1.5 : 1) : current.skinMegapixels,
+        skinMegapixels: jobEngine === 'singularity' ? (job.megapixels !== undefined && job.megapixels > 1 ? 1.5 : job.megapixels === 0.8 ? 0.8 : 1) : current.skinMegapixels,
         skinSteps: jobEngine === 'singularity' ? Math.max(4, Math.min(16, job.steps)) : current.skinSteps,
         standardSteps: jobEngine === 'standard' ? Math.max(8, Math.min(30, job.steps)) : current.standardSteps,
         spectrumSteps: jobEngine === 'spectrum' ? Math.max(8, Math.min(30, job.steps)) : current.spectrumSteps,
@@ -1903,7 +1905,7 @@ function App() {
       const found = longTakePromptParts(prompt).length
       if (found !== longTakeParts) return setMainError('generation', `טייק ארוך: כתבו ${longTakeParts} חלקים, מופרדים בשורה שיש בה רק --- (נמצאו ${found})`)
       if (batch) return setMainError('generation', 'טייק ארוך הוא עבודה אחת: בטלו את מצב הבאץ׳')
-    } else if (effectiveEngine === 'singularity' && (duration < SKIN_DURATION[0] || duration > SKIN_DURATION[1])) return setMainError('generation', `Singularity תומך ב־${SKIN_DURATION[0]}–${SKIN_DURATION[1]} שניות — רק זה נבדק`)
+    } else if (effectiveEngine === 'singularity' && (duration < SKIN_DURATION[0] || duration > skinMaxSeconds)) return setMainError('generation', `Singularity ב־${skinMegapixels.toFixed(1)} MP תומך ב־${SKIN_DURATION[0]}–${skinMaxSeconds} שניות (7 ב־1.5MP, 10 ב־1MP, 15 ב־0.8MP) — רק זה נבדק`)
     if (seedEnabled && !seedInput.trim()) return setMainError('generation', 'יש להזין מספר Seed או לבטל את הסימון')
     if (batch && paragraphCount > 20) return setMainError('generation', 'אפשר להוסיף עד 20 פרומפטים יחד')
     if (connected && (!batch || mode !== 'text' || paragraphCount < 2)) return setMainError('generation', 'רצף מחובר דורש לפחות שני פרומפטים במצב טקסט')
@@ -2290,12 +2292,12 @@ function App() {
               </div>
               <div className="setting-title turbo-profile-title"><span>גודל</span><small>9:16 או 16:9</small></div>
               <div className="turbo-profile-toggle">
-                {((longTake15 ? [0.8] : [1, 1.5]) as SkinMegapixels[]).map(value => <button key={value} type="button" disabled={value === 0.8} className={skinMegapixels === value ? 'active' : ''} aria-pressed={skinMegapixels === value} onClick={() => { setPreferences(current => ({ ...current, skinMegapixels: value, skinOptions: value > 1 && current.skinOptions.part_seconds === 10 ? { ...current.skinOptions, part_seconds: 7 } : current.skinOptions })); if (value > 1 && longTakePartSeconds === 10 && longTakeParts > 1) setDuration(longTakeParts * 7) }}><strong dir="ltr">{value.toFixed(1)} MP · {SKIN_SIZES[value][skinAspect].join('×')}</strong><small>{value === 0.8 ? 'רק לחלקים של 15 שנ׳ (נבחר אוטומטית)' : value === 1 ? 'נבדק · ≈5.5–8 דק׳' : 'בבדיקה · עור חד יותר, איטי יותר'}</small></button>)}
+                {((longTake15 ? [0.8] : longTakeParts > 1 ? [1, 1.5] : [0.8, 1, 1.5]) as SkinMegapixels[]).map(value => <button key={value} type="button" disabled={longTake15} className={skinMegapixels === value ? 'active' : ''} aria-pressed={skinMegapixels === value} onClick={() => { setPreferences(current => ({ ...current, skinMegapixels: value, skinOptions: value > 1 && current.skinOptions.part_seconds === 10 ? { ...current.skinOptions, part_seconds: 7 } : current.skinOptions })); if (value > 1 && longTakePartSeconds === 10 && longTakeParts > 1) setDuration(longTakeParts * 7); if (longTakeParts <= 1 && duration > SKIN_MAX_SECONDS[value]) setDuration(SKIN_MAX_SECONDS[value]) }}><strong dir="ltr">{value.toFixed(1)} MP · {SKIN_SIZES[value][skinAspect].join('×')}</strong><small>{longTake15 ? 'רק לחלקים של 15 שנ׳ (נבחר אוטומטית)' : value === 0.8 ? 'עד 15 שנ׳ בעבודה אחת · פחות פרטים' : value === 1 ? 'נבדק · ≈5.5–8 דק׳ · עד 10 שנ׳' : 'בבדיקה · עור חד יותר, איטי יותר · עד 7 שנ׳'}</small></button>)}
               </div>
               {longTakeAllowed && <>
                 <div className="setting-title turbo-profile-title"><span>טייק ארוך</span><small>Context-Loop · חלקים רציפים</small></div>
                 <div className="turbo-profile-toggle long-take-parts">
-                  {([1, 2, 3, 4, 5, 6, 7, 8, 9] as LongTakeParts[]).map(parts => <button key={parts} type="button" disabled={(mode === 'frames' && parts > LONG_TAKE_END_FRAMES_MAX) || (longTakePartSeconds === 15 && parts > LONG_TAKE_15S_MAX_PARTS)} className={longTakeParts === parts ? 'active' : ''} aria-pressed={longTakeParts === parts} onClick={() => { setSkinOption('parts', parts); setDuration(parts > 1 ? parts * longTakePartSeconds : Math.min(duration, SKIN_DURATION[1])) }}><strong dir="ltr">{parts === 1 ? 'Off' : `${parts} parts`}</strong><small dir="ltr">{parts === 1 ? '2–7 s' : `${parts * longTakePartSeconds} s`}</small></button>)}
+                  {([1, 2, 3, 4, 5, 6, 7, 8, 9] as LongTakeParts[]).map(parts => <button key={parts} type="button" disabled={(mode === 'frames' && parts > LONG_TAKE_END_FRAMES_MAX) || (longTakePartSeconds === 15 && parts > LONG_TAKE_15S_MAX_PARTS)} className={longTakeParts === parts ? 'active' : ''} aria-pressed={longTakeParts === parts} onClick={() => { setSkinOption('parts', parts); setDuration(parts > 1 ? parts * longTakePartSeconds : Math.min(duration, SKIN_MAX_SECONDS[preferences.skinMegapixels])) }}><strong dir="ltr">{parts === 1 ? 'Off' : `${parts} parts`}</strong><small dir="ltr">{parts === 1 ? `2–${SKIN_MAX_SECONDS[preferences.skinMegapixels]} s` : `${parts * longTakePartSeconds} s`}</small></button>)}
                 </div>
                 {longTakeParts > 1 && <>
                   <div className="setting-title turbo-profile-title"><span>אורך כל חלק</span><small>7, 10 ו־15 שנ׳ עם Memory nodes אוטומטית</small></div>
@@ -2341,7 +2343,7 @@ function App() {
                 {effectiveSkinTier === 'skin_app' && <p className="setting-note">App flow uses the app's Turbo sampler; the sampler choice applies to God, Balanced and Max.</p>}
                 <button type="button" className="skin-advanced-reset" onClick={() => setPreferences(current => ({ ...current, skinOptions: SKIN_OPTION_DEFAULTS, skinSteps: 8 }))}>ברירת מחדל של החבילה</button>
               </details>
-              <p className="setting-note">Singularity Ref2VA · מעבר אחד של 8 סטפים · 1.0 או 1.5MP ב־9:16 או 16:9 · {SKIN_DURATION[0]}–{SKIN_DURATION[1]} שניות. המילה r34l1sm נוספת לבד ברמות עם People. בפרומפט: אור רך, פנים גדולות בפריים, בלי glow/flawless/wet skin ובלי הוראות שליליות.</p>
+              <p className="setting-note">Singularity Ref2VA · מעבר אחד של 8 סטפים · 0.8, 1.0 או 1.5MP ב־9:16 או 16:9 · {SKIN_DURATION[0]}–{skinMaxSeconds} שניות בגודל הזה (7 ב־1.5MP, 10 ב־1MP, 15 ב־0.8MP). המילה r34l1sm נוספת לבד ברמות עם People. בפרומפט: אור רך, פנים גדולות בפריים, בלי glow/flawless/wet skin ובלי הוראות שליליות.</p>
             </>}
             {!ltxReady && mode !== 'reference' && <p className="setting-note">LTX 2.5 ייפתח כשקבצי המודל של LTX-2.5 נמצאים בתיקיית המודלים</p>}
             {mode === 'reference' && !ltxReferenceReady && <p className="setting-note">LTX רפרנס ייפתח כשקבצי ה־Ingredients IC-LoRA וה־upscaler של LTX 2.5 או 2.3 נמצאים בתיקיית המודלים</p>}
@@ -2931,7 +2933,9 @@ const SKIN_SIZES: Record<SkinMegapixels, Record<'9:16' | '16:9', [number, number
   1: { '9:16': [768, 1344], '16:9': [1344, 768] },
   1.5: { '9:16': [928, 1632], '16:9': [1632, 928] },
 }
-const SKIN_DURATION: [number, number] = [2, 7]
+const SKIN_DURATION: [number, number] = [2, 7]   // Pika, and the Singularity minimum
+// Issue #97: the longest single Singularity job per size, as measured (long-take parts with the memory nodes).
+const SKIN_MAX_SECONDS: Record<SkinMegapixels, number> = { 1.5: 7, 1: 10, 0.8: 15 }
 const LONG_TAKE_PART_SECONDS: LongTakePartSeconds = 5
 // Issue #88: the modes a long take runs in, and Context-Loop's Frame Index Switch limit (8 end images).
 const LONG_TAKE_MODES: Mode[] = ['reference', 'text', 'opening', 'frames', 'lip_sync']

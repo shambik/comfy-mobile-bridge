@@ -40,7 +40,7 @@ from .config import (OMNI_FILES, PIKA_FILES, PIKA_TURBO4_FILES, PIKA_REF2VA_LORA
 from .db import (connect, count_jobs, find_jobs, get_job, get_sequence, init_db, jobs_revision, list_jobs,
                  list_sequences, next_position, now_iso)
 from .generation import (LONG_TAKE_PART_SECONDS, LONG_TAKE_PROMPT_LIMIT, LTX_DURATION_RANGE, LTX_REFERENCE_MAX_DURATION,
-                         OMNI_DURATION_RANGE, PIKA_TURBO4_MAX_DURATION, SKIN_DURATION_RANGE,
+                         OMNI_DURATION_RANGE, PIKA_TURBO4_MAX_DURATION, SKIN_DURATION_RANGE, SKIN_MAX_SECONDS,
                          normalize_generation_settings, normalize_skin_options)
 from .workflows import (LONG_TAKE_END_FRAMES_MAX, LONG_TAKE_SEPARATOR, long_take_delivered_frames, long_take_wide, SKIN_PEOPLE_LORA, long_take_parts, long_take_saved_parts, skin_loras,
                         skin_prompt)
@@ -2949,10 +2949,13 @@ async def create_jobs(
             if long_parts * part_seconds > 90:
                 raise HTTPException(400, f"A long take is at most 90 seconds ({90 // part_seconds} parts of "
                                          f"{part_seconds} s)")
-        elif not SKIN_DURATION_RANGE[0] <= duration <= SKIN_DURATION_RANGE[1]:
-            raise HTTPException(400, "The Singularity skin engine supports 2 to 7 seconds")
-        if long_parts <= 1 and generation.megapixels == 0.8:
-            raise HTTPException(400, "0.8 MP is only for 15 s long-take parts")
+        else:
+            # Issue #97: the longest single job depends on the size (measured: 7 s at 1.5 MP, 10 s at 1 MP, 15 s at 0.8 MP).
+            longest = SKIN_MAX_SECONDS.get(generation.megapixels, SKIN_DURATION_RANGE[1])
+            if not SKIN_DURATION_RANGE[0] <= duration <= longest:
+                raise HTTPException(400, f"Singularity at {generation.megapixels:g} MP supports "
+                                         f"{SKIN_DURATION_RANGE[0]:g} to {longest:g} seconds "
+                                         "(7 s at 1.5 MP, 10 s at 1 MP, 15 s at 0.8 MP)")
         if skin_options_value["flow"] == "pika" and (generation.steps != PIKA_STEPS or generation.workflow_variant == "skin_app"):
             raise HTTPException(400, f"The Pika flow runs {PIKA_STEPS} steps in the T8 tiers")
         if skin_options_value["speed_lora"] == "pika" and not (SKIN_MODELS / "loras" / PIKA_REF2VA_LORA).exists():

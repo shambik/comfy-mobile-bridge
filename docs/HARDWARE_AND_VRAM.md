@@ -216,8 +216,15 @@ warning above ~1.5 MP for long takes; and a batch that goes over ~55 GB of RAM m
 per batch.
 **15 s parts at 0.8 MP (issue #95).** A 15 s part (362 frames) at 1 MP sat in step 1 for 13 min at 134 W with the
 nodes and 3 small pictures (a spill). At 0.8 MP (1184x672) two of them ran in 32 min, VRAM 9.9 GB, no spill, so the
-app offers 15 s parts only at 0.8 MP (and 0.8 MP only for them), with Hard picture as tested. Two 15 s parts already
+app offers 15 s parts only at 0.8 MP, with Hard picture as tested. Two 15 s parts already
 took 45 GB of RAM in one prompt, so 15 s takes run 2 parts per batch; at most 6 parts (90 s). Step limit 400 s.
+**Single jobs by size (issue #97).** A single Singularity job is one H3 pass, like one long-take part, so it gets the
+same limits: up to 7 s at 1.5 MP, 10 s at 1 MP and 15 s at 0.8 MP (single jobs may use 0.8 MP now). A single job over
+7 s gets the two memory nodes, as long-take parts of 7 s or more do. Pika and Omni stay at 2-7 s (measured at 1.5 MP).
+GPU check 2026-12-02 (lab bridge, God int8, text 16:9, each right after a ComfyUI restart): 10 s at 1 MP 1344x768,
+243 frames, 82-83 s per step, 727 s, peak 9.76 GB; 15 s at 0.8 MP 1184x672, 362 frames, 119 s per step, 1040 s, peak
+9.84 GB; both full-decoded. The same two jobs run right after heavy upscaler jobs without a restart spilled (step 3
+past 200 s; step 1 past 400 s): restart ComfyUI before long single jobs after other heavy work.
 
 Tried without effect on the stall: unloading before sampling, the fp16 VAE, `--reserve-vram 1.5` and `3`,
 `--disable-nvml-pressure`, `empty_cache` on slowdown, a preallocated pool, a 0.2 GB VBAR cap, async offload off alone, and

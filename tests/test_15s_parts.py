@@ -101,12 +101,11 @@ class FifteenSecondApiTests(unittest.TestCase):
              patch("backend.main.prepare_reference", side_effect=prepared):
             at_1mp = post(megapixels="1")
             seven = post(duration="105", skin_options=json.dumps({**options, "parts": 7}))
-            short_08 = post(duration="5", skin_options=json.dumps({"ref_roles": ["face", "face", "layout"],
-                                                                    "ref_crops": [None, None, None]}))
+            # (issue #97: a single job at 0.8 MP is allowed now; tests/test_skin_length_by_size.py covers it)
             ten_at_08 = post(duration="20", skin_options=json.dumps({**options, "part_seconds": 10}))
             areas.clear()
             response = post()
-        for refused in (at_1mp, seven, short_08, ten_at_08):
+        for refused in (at_1mp, seven, ten_at_08):
             self.assertEqual(refused.status_code, 400, refused.text)
         self.assertIn("0.8 MP", at_1mp.text)
         self.assertIn("90 seconds", seven.text)

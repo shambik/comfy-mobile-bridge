@@ -26,7 +26,7 @@ from .diagnostics import (JobTimeline, comfy_log_lines, host_snapshot, keep_samp
 from .media import assemble_clips, extract_last_frame
 from .reference_check import sheet_frames
 from .library import finalize_completed_asset, resolve_asset_path
-from .generation import pika_options
+from .generation import pika_options, single_job_needs_memory_nodes
 from .reference_prep import prepare_reference
 from .spill_rules import SHORT_JOB_SECONDS, SpillWatch, StepClock, rule_cancel_reason, step_limit
 from .video_edit import H3_EDIT, edit_workflow
@@ -1130,6 +1130,10 @@ class QueueWorker:
                         source_audio_path=(INPUT / job["reference_audio_name"]).as_posix() if long_lip_sync else None)
                     if int((skin_options or {}).get("part_seconds") or LONG_TAKE_PART_SECONDS) >= 7:
                         workflow = apply_memory_nodes(workflow)  # issue #84
+            if single_job_needs_memory_nodes(pika, int((skin_options or {}).get("parts") or 1), job["duration"]):
+                # Issue #97: single jobs over 7 s (up to 10 s at 1 MP, 15 s at 0.8 MP) get the memory nodes the
+                # long-take parts of that length were measured with.
+                workflow = apply_memory_nodes(workflow)
         elif job["mode"] == "lip_sync":
             if job["engine"] == "fused_sla":
                 workflow_builder = "fused_sla_audio_lock_workflow"
