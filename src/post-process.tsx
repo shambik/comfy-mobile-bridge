@@ -14,6 +14,7 @@ export type PostOptions = {
   detail?: string; detail_label?: string; trimmed_frames?: number; fps_target?: number
   cuts?: number[]   // issue #43: frames that start a new shot; RIFE/FILM smooth each shot on its own
   task?: string; task_label?: string; seconds?: number; pad_frames?: number; photos?: string[]  // H3 edit (issue #54)
+  words?: { line: string; who: string; person: string; line_start: number; strength: string }  // change what they say (#99)
 }
 // `method`: set when the source is itself an upscaled card (an RTX VSR 1920 card offers RTX VSR + H3 detail, issue #50).
 type SourceJob = { id: string; width: number; height: number; duration: number; method?: string }

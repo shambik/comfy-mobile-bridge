@@ -72,6 +72,7 @@ Anything marked **untested** is a reasonable default, not a measured result.
 | More real detail in any finished shot | **RTX VSR** to 1920, then **פרטים H3** on that card (the button is on every finished video since issue #69) | Strength 0.45 (recommended) or 0.30-0.75; about 5.5 min per 5 s at 1920; best results on Pika and Turbo v4 lip-sync shots (see "H3 detail" below) |
 | Change clothes, style or a head in a finished or uploaded video | **עריכה** on its card, or **עריכת וידאו** in the results header | 480×864 (default, ~2 min per 5 s) or 704×1280 (~5.5 min, sharper); 10 s at 480 only; outfit from photos at 480 only (see "H3 video edit" below) |
 | A character doing the moves of a video in a new place | **עריכה** → **העברת תנועה** | A library character or a sheet photo, three short boxes (character, what they do, new place); 480 (~3.5 min) or 704 (~6.5 min), 5 s (see "Motion transfer" below) |
+| A person in a finished clip saying something else, in their own voice | **עריכה** → **לשנות מה הוא אומר** | Tap the face, the new line, when it starts, a few words about the person; 0.9 (lips move most) or 0.7; 5 s, about 6 min (see "Change what they say" below) |
 | The most realistic person on camera (skin, tears, talking to the lens) | **Singularity** reference, God tier, int8 attention, from a photo-style character sheet | Keeper `a6331f7f`: 1.5 MP, 8 steps, the official structured prompt; about 7 min per 5 s (see "Realism reference" below) |
 | Still images | **Image Lab** or **H3 still** | Recipes listed per workflow in the Image Lab page |
 
@@ -673,6 +674,33 @@ crouched and ran but never leapt, and a bag became a board. Use clear, slower mo
 
 5 s only (10 s was not run). Pixaroma's notes: blurred fast hands come out smeared; the last half-second is the
 weakest; another seed gives another take.
+
+## Change what they say (2026-12-02, issue #99)
+
+In the edit sheet: **לשנות מה הוא אומר**. The person's face is redrawn so they say a new line in **their own voice from
+the clip**; the rest of the picture and the sound stay. Pick the clip (one shot, the first 5 s are used), tap the
+speaker's face (needed when there is more than one person), choose man / woman / other, type the new line (English,
+about 2-3 s of speech), set when it starts (the original sound, other people's lines included, plays until then;
+start it in a quiet moment just before the old words), describe the person in a few words, and pick the strength.
+
+Recipe (lab D:/h3-omnilab/tests/swap_redub, approved by the user on two scenes):
+
+| Part | Setting | Why |
+|---|---|---|
+| Face redraw | H3 Face Refine track + 1024 canvas, SAM 3.1 face mask, Singularity Pruned v1.3 int8 + People + Turbo v4, int8 attention, T8 Dual-Clock beta 12/3, 8 steps cut to 0.7 or 0.9, tiled decode, stitched back | the whole face in one render; masking the eyes out or pasting the original eyes back never blended ("looks like shit") |
+| Face pictures | three tight crops of the person from the clip (frames 6, 62, 118) | one photo copied that frame's look-down eyes; no photo changed the person |
+| Voice | MelBandRoFormer vocals of the part being replaced as the H3 voice reference, audio stream starting from silence, prompt: "exactly the voice from <Audio 1>, only the words are new" | a voice from another clip "doesn't sound like her"; the stronger wording made the voice right |
+| Sound | the original background for the whole clip + the original voices until the start + the new voice after | H3's whole new soundtrack had quieter zaps and noise; a fixed switch cut a line that started early |
+| Polish | none (no VOSR2) | the same look in 5.8 min instead of 13.4 (VOSR2 alone took 7.5 min at 1024) |
+
+| Lab run | Source | Time | Verdict |
+|---|---|---|---|
+| Man by the window (realism keeper a6331f7f), "I should have stayed with you." | 1632×928 | 0.7: 359 s; 0.9: 395 s, 9.86 GB | "these look good" |
+| Vex beside Doc (talk test 8cf46137), "Wait... Doc, is it breathing?", Doc's own line kept | 928×1632 | 0.7: 359 s; 0.9: 392 s | "both are good" |
+
+Limits (the server refuses the rest): 5 s, sources up to 1664×928 or 928×1664, a sound track, strength 0.7 or 0.9, the
+line starting between 0.3 and 4 s. Not run: 1080p sources, 10 s, other languages in `<d>`.
+Only faces and voices you have the right to use: your own, invented characters, or people who agreed.
 
 ## Singularity, Pika and the official LTX templates
 

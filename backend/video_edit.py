@@ -17,13 +17,26 @@ video (RT-DETR v4 person box -> SDPose whole-body stick figure -> the Comfy-Org 
 strength 1) drive a character from a sheet (Ref2VA <Picture 1>) in a new place; DMAD at 0.7, 8 steps. Tai chi and
 dance clips with a pixaroma sheet and two app library characters followed the moves: 704x1280 388-397 s (peak
 9.96 GB), 480x864 204-210 s (~9 GB). Only 5 s (124 frames) was run, so 10 s is refused.
+
+Change what a person says (issue #99, lab 2026-12-02, D:/h3-omnilab/tests/swap_redub, approved by the user on two
+scenes: a crying man in close-up 1632x928 and a woman in a two-shot 928x1632 where another man speaks first): the
+person's whole face is redrawn so they say a new line in their own voice; everything else and the rest of the sound
+stay. Face tracked (H3 Face Refine) and cut to a 1024 canvas, SAM 3.1 face mask, Singularity ref2va Pruned v1.3 int8 +
+People + Turbo v4 with int8 attention and the T8 Dual-Clock sampler (beta, 12/3, 8 steps) cut to strength 0.7 or 0.9;
+three tight crops of the person's face from the clip as <Picture 1-3> (one photo copied that frame's eyes, none
+changed the person); the person's own voice (MelBandRoFormer vocals of the part being replaced) as <Audio 1>, the
+audio stream starting from silence; tiled decode; stitched back. Sound: the original background for the whole clip
+(MelBandRoFormer instruments) + the original voices until the new line starts + the new voice after (a fixed switch
+cut a line that started early; the whole new voice track replaced another speaker's line). ~6-6.6 min per 5 s, peak
+9.5-9.9 GB. Only 5 s and sources up to 1664x928 / 928x1664 were run.
 """
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
-from .config import AUDIO_VAE, FUSED_VIDEO_VAE, MODELS, REF2VA_MODEL, TEXT_ENCODER
+from .config import (AUDIO_VAE, FUSED_VIDEO_VAE, MODELS, REF2VA_MODEL, SINGULARITY_MODEL, SKIN_MODELS,
+                     SKIN_PEOPLE_LORA, TEXT_ENCODER, TURBO_LORAS)
 
 H3_EDIT = "h3edit"
 EDIT_FPS = 24
@@ -49,7 +62,51 @@ EDIT_TASKS = {
              "photos": (1, 1), "sizes": ("480", "704"), "seconds": (5, 10)},
     "motion": {"label": "Motion transfer", "lora": None, "trigger": None,
                "photos": (1, 1), "sizes": ("480", "704"), "seconds": (5,)},
+    "words": {"label": "Change what they say", "lora": None, "trigger": None,
+              "photos": (0, 0), "sizes": ("source",), "seconds": (5,)},
 }
+WORDS_FRAMES = 124                        # 5.17 s, the only length the lab ran
+WORDS_STRENGTHS = ("0.7", "0.9")          # both approved; 0.9 moves the lips more
+WORDS_MAX_PIXELS = 1664 * 928             # the largest source the lab ran (928x1664 and 1632x928)
+WORDS_LINE_START = (0.3, 4.0)             # seconds; the new line needs room after it in a 5.17 s clip
+WORDS_PEOPLE = {"man": "man", "woman": "woman", "person": "person"}
+MAX_LINE, MAX_WHO = 240, 400
+WORDS_CROP, WORDS_FACE_CROP = 1024, 512   # redraw canvas; the tight canvas the three face photos come from
+WORDS_FACE_FRAMES = (6, 62, 118)          # three moments of the clip for the face photos
+MELBAND_MODEL = "MelBandRoformer_fp16.safetensors"   # models/diffusion_models
+SAM31_MODEL = "sam3.1_multiplex_fp16.safetensors"   # models/checkpoints
+FACE_DETECTOR = "bbox\\face_yolov8m.pt"            # models/ultralytics
+WORDS_NODE_CLASSES = {
+    "VHS_LoadVideo", "UNETLoader", "LoraLoaderModelOnly", "MiniMaxH3TurboLoRA", "ModelAttentionBackend",
+    "CLIPLoader", "VAELoader", "H3FaceTrackCrop", "ImageFromBatch", "ResizeImageMaskNode", "CheckpointLoaderSimple",
+    "CLIPTextEncode", "SAM3_VideoTrack", "SAM3_TrackToMask", "MVEx_MaskCleanup", "MVEx_MaskToLatentSpace",
+    "VAEEncode", "SetLatentNoiseMask", "AudioAdjustVolume", "VAEEncodeAudio", "SolidMask", "LTXVConcatAVLatent",
+    "TrimAudioDuration", "MelBandRoFormerModelLoader", "MelBandRoFormerSampler", "MiniMaxH3ReferenceToVideo",
+    "MiniMaxH3DualClockSamplerT8", "SplitSigmasDenoise", "DifferentialDiffusion", "BasicGuider", "RandomNoise",
+    "SamplerCustomAdvanced", "VAEDecodeTiled", "VAEDecodeAudio", "H3FaceStitch", "AudioConcat", "AudioMerge",
+    "CreateVideo", "SaveVideo",
+}
+WORDS_TEMPLATE = """subject_definitions:
+<Subject 1> is the {person} from <Picture 1>, <Picture 2> and <Picture 3> (the same {person}), preserving {their} facial identity: {who}. {Their} voice is exactly the voice from <Audio 1>: the same timbre, pitch, texture and accent; keep {their} voice identical to <Audio 1>, only the words are new. {Their} identity and voice remain consistent throughout.
+
+summary:
+[reference generation] A five-second shot of <Subject 1> exactly as in the source video, saying a new line.
+
+retention_analysis:
+<Subject 1>: fully_preserved - facial identity, hair, expression style and clothing remain consistent.
+<Picture 1>, <Picture 2>, <Picture 3>: fully_preserved - visual identity references of the same {person}; {their} eyes follow the source video, not the pictures.
+<Audio 1>: fully_preserved - {their} exact voice timbre, pitch and accent; only the words are new.
+
+detailed_description:
+[Shot 1] From 00:00.000, <Subject 1> as in the source video, with the same framing, light, camera and expression. At {at} <Subject 1> says, in {their} own voice:
+<d>[English] {line}</d>
+Natural lip movement matched to the words. Natural skin with visible pores; true-to-life colour.
+
+overall_soundscape:
+The source video's own sound.
+
+non_diegetic_music:
+N/A"""
 MOTION_CONTROLNET = "minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors"   # models/model_patches
 MOTION_SDPOSE = "sdpose_wholebody_fp16.safetensors"                                    # models/checkpoints
 MOTION_RTDETR = "rt_detr_v4-x-hgnet_fp16.safetensors"                                   # models/diffusion_models
@@ -192,11 +249,78 @@ def build_edit_prompt(task: str, prompt: str, style: str, face: str, photos: int
     return f"{trigger} {body}"
 
 
+def build_words_prompt(line: str, who: str, person: str, line_start: float) -> str:
+    """The structured Ref2VA prompt of the lab recipe (raises ValueError with the reason)."""
+    line = re.sub(r"\s+", " ", line or "").strip()
+    who = re.sub(r"\s+", " ", who or "").strip().rstrip(".")
+    if not line:
+        raise ValueError("Write the new line they should say (in English)")
+    if len(line) > MAX_LINE:
+        raise ValueError(f"Keep the line under {MAX_LINE} characters: about 2-3 seconds of speech fits")
+    if not who:
+        raise ValueError("Describe the person in a few words (for example: a man in his thirties with dark hair and a "
+                         "short beard, a black t-shirt)")
+    if len(who) > MAX_WHO:
+        raise ValueError(f"Keep the description under {MAX_WHO} characters")
+    if person not in WORDS_PEOPLE:
+        raise ValueError("Choose man, woman or person")
+    their = {"man": "his", "woman": "her"}.get(person, "their")
+    at = line_start + 0.2
+    return WORDS_TEMPLATE.format(person=WORDS_PEOPLE[person], their=their, Their=their.capitalize(), who=who,
+                                 line=line, at=f"00:{int(at):02d}.{int(round((at % 1) * 1000)) % 1000:03d}")
+
+
+def plan_words(source: dict, line: str, line_start: float, who: str, person: str, strength: str,
+               face_x: float | None, face_y: float | None) -> dict:
+    """Change what a person says (issue #99): only what the lab ran is accepted."""
+    if source["width"] * source["height"] > WORDS_MAX_PIXELS:
+        raise ValueError(f"The clip is {source['width']}x{source['height']}; this was tested on clips up to 1632x928 "
+                         "(or 928x1664 upright). Use a 1.5 MP clip from the app")
+    if not source["audio"]:
+        raise ValueError("The clip has no sound: the new line is spoken in the person's own voice from the clip")
+    available = int(source["duration"] * EDIT_FPS + 1e-6)
+    if available < WORDS_FRAMES - EDIT_MAX_PAD_FRAMES:
+        raise ValueError(f"The clip is {source['duration']:.1f} s; it needs about 5 s (at least "
+                         f"{(WORDS_FRAMES - EDIT_MAX_PAD_FRAMES) / EDIT_FPS:.1f} s)")
+    try:
+        line_start = round(float(line_start), 2)
+    except (TypeError, ValueError):
+        raise ValueError("Set when the new line starts, in seconds") from None
+    low, high = WORDS_LINE_START
+    if not low <= line_start <= high:
+        raise ValueError(f"The new line can start between {low:g} and {high:g} s (the clip is 5.2 s)")
+    if strength not in WORDS_STRENGTHS:
+        raise ValueError("Choose strength 0.7 or 0.9")
+    point = None
+    if face_x is not None and face_y is not None:
+        if not (0 <= face_x <= 1 and 0 <= face_y <= 1):
+            raise ValueError("The face point is outside the frame")
+        point = [round(float(face_x), 4), round(float(face_y), 4)]
+    prompt = build_words_prompt(line, who, person, line_start)
+    clean_line = re.sub(r"\s+", " ", line).strip()[:MAX_LINE]
+    return {"operation": "edit", "method": H3_EDIT, "task": "words", "task_label": EDIT_TASKS["words"]["label"],
+            "size": "source", "style": None, "user_prompt": clean_line, "face": None, "motion": None, "prompt": prompt,
+            "words": {"line": clean_line, "who": who.strip()[:MAX_WHO], "person": person, "line_start": line_start,
+                      "strength": strength, "face_point": point},
+            "source_width": source["width"], "source_height": source["height"], "source_fps": source["fps"],
+            "source_frames": source["frames"], "source_duration": round(source["duration"], 3),
+            "audio": True, "width": source["width"], "height": source["height"], "fps": EDIT_FPS,
+            "frames": WORDS_FRAMES, "seconds": 5, "output_duration": round(WORDS_FRAMES / EDIT_FPS, 3),
+            "pad_frames": max(0, WORDS_FRAMES - available), "long_side": max(source["width"], source["height"]),
+            "crop_percent": 0.0, "photos": []}
+
+
 def plan_edit(source: dict, task: str, size: str | None, seconds: int | None, prompt: str, style: str, face: str,
-              photos: int, character: str = "", action: str = "", place: str = "") -> dict:
+              photos: int, character: str = "", action: str = "", place: str = "", line: str = "",
+              line_start: float = 0.0, who: str = "", person: str = "", strength: str = "",
+              face_x: float | None = None, face_y: float | None = None) -> dict:
     """Check the request and the source probe against the tested limits; return the stored post options."""
     if task not in EDIT_TASKS:
         raise ValueError("Choose an edit: " + ", ".join(EDIT_TASKS))
+    if task == "words":
+        if photos:
+            raise ValueError("Change what they say takes no photos: the face photos come from the clip")
+        return plan_words(source, line, line_start, who, person, strength, face_x, face_y)
     spec = EDIT_TASKS[task]
     size = size or EDIT_DEFAULT_SIZE
     seconds = int(seconds or 5)
@@ -242,11 +366,13 @@ def _crop_percent(width: int, height: int, target_width: int, target_height: int
 
 def edit_input_command(options: dict, source: Path, out: Path) -> list[str]:
     """Scale and centre-crop the source to the edit size at 24 fps, first `frames` frames (the last one held when the
-    clip is a little short), with its sound cut to the same length (silence when it has none)."""
+    clip is a little short), with its sound cut to the same length (silence when it has none). Change what they say
+    keeps the source size (the face is cut out and redrawn on its own canvas)."""
     width, height, frames = options["width"], options["height"], options["frames"]
     seconds = f"{frames / EDIT_FPS:.6f}"
-    video = (f"fps={EDIT_FPS},scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-             f"crop={width}:{height},setsar=1,tpad=stop_mode=clone:stop={EDIT_MAX_PAD_FRAMES + 12}")
+    size = (f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height},"
+            if options.get("task") != "words" else "")
+    video = f"fps={EDIT_FPS},{size}setsar=1,tpad=stop_mode=clone:stop={EDIT_MAX_PAD_FRAMES + 12}"
     command = ["ffmpeg", "-v", "error", "-y", "-i", str(source)]
     if options.get("audio"):
         command += ["-filter_complex", f"[0:v]{video}[v];[0:a]apad[a]", "-map", "[v]", "-map", "[a]"]
@@ -305,9 +431,118 @@ def motion_workflow(options: dict, video_name: str, prefix: str, seed: int) -> d
     return g
 
 
+def words_workflow(options: dict, video_name: str, prefix: str, seed: int) -> dict:
+    """Change what a person says: the lab graph (run_vex_multi.py / run_newwords_keeper_multi.py) for the app."""
+    words = options["words"]
+    start, total = float(words["line_start"]), WORDS_FRAMES / EDIT_FPS
+    rest = round(total - start, 4)
+    point = words.get("face_point")
+    track = {"detector": FACE_DETECTOR, "confidence": 0.35, "canvas_mode": "manual", "smooth_window": 21,
+             "size_smooth_window": 51, "smooth_method": "gaussian", "size_mode": "per_frame", "identity_track": True,
+             "identity_threshold": 0.28, "fallback_detector": "none", "fallback_head_frac": 0.5, "select_index": 0,
+             "identity_model": "insightface", "cut_detection": "none", "cut_threshold": 3.0, "absent_shots": "off",
+             "select": "closest_to_xy" if point else "largest_face",
+             "X": round(point[0] * options["width"]) if point else 0,
+             "Y": round(point[1] * options["height"]) if point else 0, "frame_index": 0}
+    face_text = WORDS_PEOPLE[words["person"]] + "'s face"
+    g = {
+        "260": {"class_type": "VHS_LoadVideo", "inputs": {
+            "video": video_name, "force_rate": 0, "custom_width": 0, "custom_height": 0, "frame_load_cap": 0,
+            "skip_first_frames": 0, "select_every_nth": 1, "format": "AnimateDiff"}},
+        "30": {"class_type": "UNETLoader", "inputs": {"unet_name": SINGULARITY_MODEL, "weight_dtype": "default"}},
+        "31": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["30", 0], "lora_name": SKIN_PEOPLE_LORA,
+                                                               "strength_model": 1.0}},
+        "32": {"class_type": "MiniMaxH3TurboLoRA", "inputs": {"model": ["31", 0], "lora_name": TURBO_LORAS["v4"],
+                                                              "strength": 1.0, "low_vram": True}},
+        "AT": {"class_type": "ModelAttentionBackend", "inputs": {"model": ["32", 0],
+                                                                 "attention": "comfy kitchen attention"}},
+        "15": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER, "type": "minimax", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": FUSED_VIDEO_VAE}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": AUDIO_VAE}},
+        # the redraw canvas, and a tight canvas the three face photos come from (same person, same selection)
+        "163": {"class_type": "H3FaceTrackCrop", "inputs": {"images": ["260", 0], "crop_factor": 2.5,
+                                                            "canvas_width": WORDS_CROP, "canvas_height": WORDS_CROP,
+                                                            **track}},
+        "FT": {"class_type": "H3FaceTrackCrop", "inputs": {"images": ["260", 0], "crop_factor": 1.5,
+                                                           "canvas_width": WORDS_FACE_CROP,
+                                                           "canvas_height": WORDS_FACE_CROP, **track}},
+        "233": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": SAM31_MODEL}},
+        "234": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["233", 1], "text": face_text}},
+        "235": {"class_type": "SAM3_VideoTrack", "inputs": {"images": ["163", 0], "model": ["233", 0],
+                                                            "conditioning": ["234", 0], "detection_threshold": 0.5,
+                                                            "max_objects": 1, "detect_interval": 1}},
+        "236": {"class_type": "SAM3_TrackToMask", "inputs": {"track_data": ["235", 0], "object_indices": "0"}},
+        "240": {"class_type": "MVEx_MaskCleanup", "inputs": {"masks": ["236", 0], "threshold": 0.3,
+                                                             "method": "shrink_grow", "method.shrink": 12,
+                                                             "method.min_frames": 4, "edge_grow": 16}},
+        "241": {"class_type": "MVEx_MaskToLatentSpace", "inputs": {"masks": ["240", 0], "vae": ["3", 0],
+                                                                   "compression": "auto", "spatial_method": "max",
+                                                                   "temporal_method": "max", "grow_spatial": 36,
+                                                                   "grow_temporal": 1, "grow_temp_mode": "both"}},
+        "244": {"class_type": "VAEEncode", "inputs": {"pixels": ["163", 0], "vae": ["3", 0]}},
+        "242": {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["244", 0], "mask": ["241", 0]}},
+        # the audio stream starts from silence (the clip's sound turned down 100 dB) and is free
+        "RS": {"class_type": "AudioAdjustVolume", "inputs": {"audio": ["260", 2], "volume": -100}},
+        "250": {"class_type": "VAEEncodeAudio", "inputs": {"audio": ["RS", 0], "vae": ["4", 0]}},
+        "251": {"class_type": "SolidMask", "inputs": {"value": 1.0, "width": 32, "height": 32}},
+        "252": {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["250", 0], "mask": ["251", 0]}},
+        "247": {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": ["242", 0], "audio_latent": ["252", 0]}},
+        # the person's own voice: vocals of the part being replaced
+        "VM": {"class_type": "MelBandRoFormerModelLoader", "inputs": {"model_name": MELBAND_MODEL}},
+        "VT": {"class_type": "TrimAudioDuration", "inputs": {"audio": ["260", 2], "start_index": start,
+                                                             "duration": rest}},
+        "VS": {"class_type": "MelBandRoFormerSampler", "inputs": {"model": ["VM", 0], "audio": ["VT", 0]}},
+    }
+    rtv = {"clip": ["15", 0], "vae": ["3", 0], "audio_vae": ["4", 0], "prompt": options["prompt"],
+           "width": ["163", 4], "height": ["163", 5], "length": ["163", 6], "ref_image_size": "match",
+           "ref_audios.ref_audio_0": ["VS", 0]}
+    for index, frame in enumerate(WORDS_FACE_FRAMES):
+        g[f"P{index}a"] = {"class_type": "ImageFromBatch", "inputs": {"image": ["FT", 0], "batch_index": frame,
+                                                                      "length": 1}}
+        g[f"P{index}c"] = {"class_type": "ResizeImageMaskNode", "inputs": {
+            "input": [f"P{index}a", 0], "resize_type": "scale to multiple", "resize_type.multiple": 32,
+            "scale_method": "area"}}
+        rtv[f"ref_images.ref_image_{index}"] = [f"P{index}c", 0]   # flat keys: ComfyUI drops nested ref inputs
+    g.update({
+        "164": {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": rtv},
+        "DC": {"class_type": "MiniMaxH3DualClockSamplerT8", "inputs": {
+            "model": ["AT", 0], "av_latent": ["247", 0], "steps": 8, "shift_video": 12.0, "shift_audio": 3.0,
+            "sampler_name": "dual_clock_euler", "scheduler": "beta"}},
+        "SD": {"class_type": "SplitSigmasDenoise", "inputs": {"sigmas": ["DC", 2], "denoise": float(words["strength"])}},
+        "254": {"class_type": "DifferentialDiffusion", "inputs": {"model": ["DC", 0], "strength": 1.0}},
+        "171": {"class_type": "BasicGuider", "inputs": {"model": ["254", 0], "conditioning": ["164", 0]}},
+        "165": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed) % EDIT_SEED_MOD}},
+        "174": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["165", 0], "guider": ["171", 0],
+                                                                  "sampler": ["DC", 1], "sigmas": ["SD", 1],
+                                                                  "latent_image": ["247", 0]}},
+        "183": {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["174", 0], "vae": ["3", 0], "tile_size": 512,
+                                                           "overlap": 64, "temporal_size": 64, "temporal_overlap": 16}},
+        "DA": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["174", 0], "vae": ["4", 0]}},
+        "191": {"class_type": "H3FaceStitch", "inputs": {
+            "base_images": ["260", 0], "refined_crops": ["183", 0], "transform": ["163", 1], "masks": ["236", 0],
+            "paste_region": "face_only", "mask_dilation": 24, "feather": 24, "colour_match": 1.0, "blend": 1.0,
+            "undetected_frames": "fade_out", "feather_scales_with_crop": False}},
+        # sound: the original background throughout + the original voices until the new line + the new voice after
+        "so": {"class_type": "MelBandRoFormerSampler", "inputs": {"model": ["VM", 0], "audio": ["260", 2]}},
+        "sn": {"class_type": "MelBandRoFormerSampler", "inputs": {"model": ["VM", 0], "audio": ["DA", 0]}},
+        "v0": {"class_type": "TrimAudioDuration", "inputs": {"audio": ["so", 0], "start_index": 0.0, "duration": start}},
+        "v1": {"class_type": "TrimAudioDuration", "inputs": {"audio": ["sn", 0], "start_index": start, "duration": rest}},
+        "vc": {"class_type": "AudioConcat", "inputs": {"audio1": ["v0", 0], "audio2": ["v1", 0], "direction": "after"}},
+        "mx": {"class_type": "AudioMerge", "inputs": {"audio1": ["so", 1], "audio2": ["vc", 0], "merge_method": "add"}},
+        "193": {"class_type": "CreateVideo", "inputs": {"images": ["191", 0], "audio": ["mx", 0],
+                                                        "fps": float(EDIT_FPS)}},
+        "194": {"class_type": "SaveVideo", "inputs": {"video": ["193", 0], "filename_prefix": prefix, "format": "mp4",
+                                                      "format.codec": "h264", "format.codec.encoding": "re-encode",
+                                                      "format.codec.encoding.crf": 12.0}},
+    })
+    return g
+
+
 def edit_workflow(options: dict, video_name: str, prefix: str, seed: int) -> dict:
     if options["task"] == "motion":
         return motion_workflow(options, video_name, prefix, seed)
+    if options["task"] == "words":
+        return words_workflow(options, video_name, prefix, seed)
     task = EDIT_TASKS[options["task"]]
     g = {"1": {"class_type": "LoadVideo", "inputs": {"file": video_name}},
          "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
@@ -349,11 +584,18 @@ def edit_workflow(options: dict, video_name: str, prefix: str, seed: int) -> dic
 def edit_node_classes(options: dict) -> set[str]:
     if options["task"] == "motion":
         return MOTION_NODE_CLASSES
+    if options["task"] == "words":
+        return WORDS_NODE_CLASSES
     return NODE_CLASSES_WITH_PHOTOS if options.get("photos") else NODE_CLASSES
 
 
 def edit_required_files(options: dict) -> list[Path]:
     loras = MODELS / "loras" / EDIT_LORA_DIR
+    if options["task"] == "words":
+        return [SKIN_MODELS / "diffusion_models" / SINGULARITY_MODEL, SKIN_MODELS / "loras" / SKIN_PEOPLE_LORA,
+                MODELS / "loras" / TURBO_LORAS["v4"], MODELS / "text_encoders" / TEXT_ENCODER,
+                MODELS / "vae" / FUSED_VIDEO_VAE, MODELS / "vae" / AUDIO_VAE, MODELS / "checkpoints" / SAM31_MODEL,
+                MODELS / "diffusion_models" / MELBAND_MODEL, MODELS / "ultralytics" / "bbox" / "face_yolov8m.pt"]
     if options["task"] == "motion":
         return [MODELS / "diffusion_models" / REF2VA_MODEL, loras / DMAD_LORA,
                 MODELS / "model_patches" / MOTION_CONTROLNET, MODELS / "checkpoints" / MOTION_SDPOSE,
@@ -365,6 +607,10 @@ def edit_required_files(options: dict) -> list[Path]:
 
 def edit_title(options: dict, source_prompt: str) -> str:
     motion = options.get("motion") or {}
+    if options.get("task") == "words":
+        words = options["words"]
+        return (f"Change what they say · strength {words['strength']} · {options['width']}x{options['height']} · 5 s"
+                f" · \"{words['line'][:140]}\"")
     what = (f"{motion['action']} in {motion['place']}" if motion else
             options.get("user_prompt") or options.get("face") or EDIT_STYLES.get(options.get("style") or "", ""))
     head = f"H3 edit · {options['task_label']} · {options['width']}x{options['height']} · {options['seconds']} s"
