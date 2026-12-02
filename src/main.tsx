@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ArrowDown, ArrowUp, AudioLines, BrainCircuit, Check, ChevronDown, ChevronLeft, ChevronsDownUp, ChevronsUpDown, Clapperboard, Combine, Copy, Download, Folder, FolderPlus, Gauge, Image as ImageIcon, Link2, LoaderCircle, Lock, Mic, Minus, Move, Pencil, Play, Plus, Power, RefreshCw, Route, Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Upload, X, Zap, Users, Wand2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, AudioLines, BrainCircuit, Check, ChevronDown, ChevronLeft, ChevronsDownUp, ChevronsUpDown, Clapperboard, Combine, Copy, Download, Folder, FolderPlus, Gauge, Image as ImageIcon, Link2, LoaderCircle, Lock, Mic, Minus, Move, Pencil, Play, Plus, Power, RefreshCw, Route, Search, Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Upload, X, Zap, Users, Wand2 } from 'lucide-react'
 import './styles.css'
 import { ProductionStudio } from './production'
 import { AppModal, useAppModal, type AppModalRequest } from './app-modal'
@@ -622,6 +622,14 @@ function formatVaultDuration(value: number) {
 
 function VideoVaultPage({ csrf, askConfirm }: { csrf: string; askConfirm: (request: Omit<AppModalRequest, 'type'>) => Promise<boolean> }) {
   const [items, setItems] = useState<VideoVaultItem[]>([])
+  // Issue #98: find saved videos by ID (8 characters are enough) or words of the name; a ?vault= link fills it.
+  const [vaultFind, setVaultFind] = useState(() => { try { return new URLSearchParams(window.location.search).get('vault') || '' } catch { return '' } })
+  const vaultTokens = vaultFind.trim().toLowerCase().split(/[\s,;]+/).map(token => token.replace(/^[`'"(]+|[`'").]+$/g, '')).filter(Boolean)
+  // Any piece anywhere in the ID or the name.
+  const vaultHits = (item: VideoVaultItem) => vaultTokens.filter(token => `${item.id} ${item.original_name}`.toLowerCase().includes(token)).length
+  // Only the videos matching the most pieces: words narrow the search, several pasted IDs still all show.
+  const vaultBest = vaultTokens.length ? Math.max(0, ...items.map(vaultHits)) : 0
+  const shownItems = vaultTokens.length ? items.filter(item => vaultBest > 0 && vaultHits(item) === vaultBest) : items
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
@@ -725,14 +733,22 @@ function VideoVaultPage({ csrf, askConfirm }: { csrf: string; askConfirm: (reque
     </div>
     <div className="video-vault-toolbar">
       <label className="video-vault-upload"><Plus size={17} /><span>{busy && !busy.startsWith('delete:') ? 'Adding…' : 'Add video'}</span><input type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/mpeg" onChange={event => { void upload(event) }} disabled={!!busy} /></label>
-      <span className="video-vault-count">{items.length} {items.length === 1 ? 'video' : 'videos'} stored</span>
+      <span className="video-vault-count">{vaultTokens.length ? `${shownItems.length} of ${items.length} shown` : `${items.length} ${items.length === 1 ? 'video' : 'videos'} stored`}</span>
       {busy.startsWith('delete:') && <span className="video-vault-progress" role="status"><LoaderCircle className="spin" size={14} /> Deleting stored file…</span>}
     </div>
+    <div className="results-find">
+      <label><Search size={16} /><input type="search" dir="auto" value={vaultFind} onChange={event => {
+        setVaultFind(event.target.value)
+        try { const url = new URL(window.location.href); if (event.target.value.trim()) url.searchParams.set('vault', event.target.value.trim()); else url.searchParams.delete('vault'); window.history.replaceState(null, '', url.toString()) } catch { /* optional */ }
+      }} placeholder="Find: any part of an ID or the name" aria-label="Find saved videos" /></label>
+      {!!vaultFind && <button type="button" onClick={() => { setVaultFind(''); try { const url = new URL(window.location.href); url.searchParams.delete('vault'); window.history.replaceState(null, '', url.toString()) } catch { /* optional */ } }} aria-label="Clear search"><X size={15} /></button>}
+    </div>
     {error && <div className="video-vault-error" role="alert">{error}</div>}
+    {!!vaultTokens.length && !!items.length && !shownItems.length && <div className="video-vault-empty"><Search size={22} /><strong>No saved video matches this search</strong></div>}
     {loading && !items.length && <div className="video-vault-empty"><LoaderCircle className="spin" size={20} /> Loading saved videos…</div>}
     {!loading && !items.length && <div className="video-vault-empty"><Clapperboard size={24} /><strong>No videos in the vault yet</strong><span>Add a finished MP4, MOV, WebM, MKV, or MPEG file above.</span></div>}
-    {!!items.length && <div className="video-vault-grid">
-      {items.map(item => <article className="video-vault-card" key={item.id}>
+    {!!shownItems.length && <div className="video-vault-grid">
+      {shownItems.map(item => <article className="video-vault-card" key={item.id}>
         {item.available ? <video ref={element => { videoRefs.current[item.id] = element }} src={item.video_url} controls preload="metadata" playsInline /> : <div className="video-vault-missing"><Clapperboard size={24} /><span>The stored file is missing</span></div>}
         <div className="video-vault-card-body">
           <h3 dir="auto" title={item.original_name}>{item.original_name}</h3>
@@ -751,7 +767,8 @@ function VideoVaultPage({ csrf, askConfirm }: { csrf: string; askConfirm: (reque
 function App() {
   const appModal = useAppModal()
   const feedback = useFeedback()
-  const [page, setPage] = useState<Page>('studio')
+  // A ?vault= link (issue #98) opens the Video Vault; ?find= stays on Studio.
+  const [page, setPage] = useState<Page>(() => { try { return new URLSearchParams(window.location.search).get('vault') ? 'video_vault' : 'studio' } catch { return 'studio' } })
   const [csrf, setCsrf] = useState('')
   const [jobs, setJobs] = useState<Job[]>([])
   const [jobsTotal, setJobsTotal] = useState(0)
@@ -860,6 +877,13 @@ function App() {
   const [editFolder, setEditFolder] = useState('')
   const [editFilename, setEditFilename] = useState('')
   const [collapsedAssetGroups, setCollapsedAssetGroups] = useState<Record<string, boolean>>({})
+  // Issue #98: find results by job ID (8 characters are enough), output file name or words; a ?find= link fills it.
+  const [findText, setFindText] = useState(() => { try { return new URLSearchParams(window.location.search).get('find') || '' } catch { return '' } })
+  const [foundJobs, setFoundJobs] = useState<Job[] | null>(null)
+  const [findLoading, setFindLoading] = useState(false)
+  const findQuery = findText.trim()
+  const resultsSectionRef = useRef<HTMLElement | null>(null)
+  const findScrolledRef = useRef(false)
   // The waiting jobs fold away like a result folder; the choice is per browser and survives a reload.
   const [queueCollapsed, setQueueCollapsed] = useState(() => {
     try { return localStorage.getItem(queueCollapsedKey) === '1' } catch { return false }
@@ -980,6 +1004,35 @@ function App() {
     const timer = window.setInterval(() => { void load(false) }, 2000)
     return () => window.clearInterval(timer)
   }, [page])
+
+  // Search the whole job table (issue #98); re-run when the catalog changes so finished jobs appear. The address keeps
+  // ?find= in step with the box, so the page can be reloaded or shared.
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href)
+      if (findQuery) url.searchParams.set('find', findQuery); else url.searchParams.delete('find')
+      window.history.replaceState(null, '', url.toString())
+    } catch { /* address bar update is optional */ }
+    if (!findQuery) { setFoundJobs(null); setFindLoading(false); return }
+    let canceled = false
+    setFindLoading(true)
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(`/api/jobs?find=${encodeURIComponent(findQuery)}&include_library=false&include_sequences=false`, { cache: 'no-store' })
+        if (response.ok && !canceled) setFoundJobs((await response.json()).jobs || [])
+      } catch { /* the next catalog refresh retries */ } finally {
+        if (!canceled) setFindLoading(false)
+      }
+    }, 250)
+    return () => { canceled = true; window.clearTimeout(timer) }
+  }, [findQuery, jobs])
+
+  useEffect(() => {
+    // The results section mounts only once history has loaded, so wait for both before the one jump a ?find= link makes.
+    if (!foundJobs || findScrolledRef.current || !resultsSectionRef.current || !new URLSearchParams(window.location.search).get('find')) return
+    findScrolledRef.current = true
+    window.setTimeout(() => resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100)
+  }, [foundJobs, jobs])
 
   useEffect(() => {
     if (csrf) return
@@ -1344,7 +1397,15 @@ function App() {
   ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
   // Mount history progressively so mobile browsers do not create every video
   // element at once. All records remain loaded for counts and bulk actions.
-  const displayedResultAssets = visibleResultAssets
+  // While searching (issue #98) the tree shows the matches from the whole job table, in every project.
+  const findPieces = findQuery.toLowerCase().split(/[\s,;]+/).map(token => token.replace(/^[`'"(\[<]+|[`'")\]>]+$/g, '')).filter(token => token.length > 1)
+  const findSequences = findPieces.length ? sequenceHistory.filter(sequence => findPieces.some(piece => `${sequence.id} ${sequence.title}`.toLowerCase().includes(piece))) : []
+  const foundResultAssets: ResultAsset[] = [
+    ...(foundJobs || []).filter(job => !['queued', 'starting', 'running', 'verifying'].includes(job.status)).map(job => ({ kind: 'job' as const, id: job.id, created_at: job.created_at, job })),
+    ...findSequences.map(sequence => ({ kind: 'sequence' as const, id: sequence.id, created_at: sequence.created_at, sequence })),
+  ]  // server order: most matching pieces first, then newest
+  const foundActiveCount = (foundJobs || []).filter(job => ['queued', 'starting', 'running', 'verifying'].includes(job.status)).length
+  const displayedResultAssets = findQuery ? foundResultAssets : visibleResultAssets
   // Bulk delete also needs to cover failed and canceled history entries. Only
   // completed entries have a generated file that can be moved to a folder.
   const bulkCandidates = visibleResultAssets.filter(asset => {
@@ -2042,7 +2103,7 @@ function App() {
   }))
 
   const renderAssetContainer = (key: string, title: string, assets: ResultAsset[], level: 'project'|'folder'|'unassigned', children?: React.ReactNode, onCreateFolder?: () => void, nestedKeys: string[] = []) => {
-    const collapsed = groupCollapsed(collapsedAssetGroups, key)
+    const collapsed = !findQuery && groupCollapsed(collapsedAssetGroups, key)
     const allNestedCollapsed = !collapsed && nestedKeys.length > 0 && nestedKeys.every(nested => groupCollapsed(collapsedAssetGroups, nested))
     return <section className={`asset-result-container ${level}${collapsed ? ' collapsed' : ''}`} key={key}>
       <div className="asset-container-head">
@@ -2064,7 +2125,7 @@ function App() {
   const renderProjectResults = (project: LibraryProject, assets: ResultAsset[]) => {
     const rootAssets = assets.filter(asset => { const assignment = assignmentFor(asset.kind, asset.id); return assignment?.project_id === project.id && !assignment.folder_id })
     const folderGroups = project.folders.map(folder => ({ folder, assets: assets.filter(asset => assignmentFor(asset.kind, asset.id)?.folder_id === folder.id) }))
-      .filter(group => group.assets.length || libraryProject === project.id || libraryProject === 'all')
+      .filter(group => group.assets.length || (!findQuery && (libraryProject === project.id || libraryProject === 'all')))
     const content = <>
       {!!rootAssets.length && renderAssetContainer(`root:${project.id}`, 'שורש הפרויקט', rootAssets, 'folder', undefined, () => { void createStudioFolder(project.id) })}
       {folderGroups.map(group => renderAssetContainer(`folder:${group.folder.id}`, group.folder.name, group.assets, 'folder', undefined, () => { void createStudioFolder(project.id) }))}
@@ -2441,9 +2502,15 @@ function App() {
       </section>}
     </section>
 
-    {(!!history.length || !!sequenceHistory.length) && <section className="results-section">
+    {(!!history.length || !!sequenceHistory.length) && <section className="results-section" ref={resultsSectionRef}>
       <div className="section-heading"><div><span>תוצאות</span><h2>הסרטונים האחרונים</h2></div><div className="section-heading-actions"><span className="selection-hint">{bulkMode ? 'בחר נכסים להעברה או מחיקה' : 'בחר לפי סדר לחיבור'}</span>{!bulkMode && <button type="button" className="bulk-mode-toggle" onClick={() => setPostSheet({ operation: 'upscale' })}><Upload size={14} /> עיבוד וידאו חיצוני</button>}{!bulkMode && <button type="button" className="bulk-mode-toggle" onClick={() => setSwapSheet({})}><Users size={14} /> החלפת דמות</button>}{!bulkMode && <button type="button" className="bulk-mode-toggle" onClick={() => setEditSheet({})}><Wand2 size={14} /> עריכת וידאו</button>}{!bulkMode && <button type="button" className="bulk-mode-toggle" onClick={toggleBulkMode}><Check size={14} /> בחירה מרובה</button>}</div></div>
       <MainSectionError message={mainErrors.library} onDismiss={() => clearMainError('library')} />
+      <div className="results-find">
+        <label><Search size={16} /><input type="search" dir="auto" value={findText} onChange={event => setFindText(event.target.value)} placeholder="חיפוש: כל חלק ממזהה, שם קובץ, תיקייה או מילים" aria-label="Find results" /></label>
+        {!!findText && <button type="button" onClick={() => setFindText('')} aria-label="Clear search"><X size={15} /></button>}
+        {!!findQuery && <span className="results-find-count" role="status">{findLoading && foundJobs === null ? 'מחפש…' : `${foundResultAssets.length} נמצאו${foundActiveCount ? ` · ${foundActiveCount} בתור או רצים למעלה` : ''}`}</span>}
+      </div>
+      {!!findQuery && !findLoading && foundJobs !== null && !foundResultAssets.length && <div className="empty"><div><Search size={22}/></div><p>{foundActiveCount ? 'The matching jobs are still queued or running (see above).' : 'No result matches this search.'}</p></div>}
       {!!selectedResults.length && <div className="join-dock">
         <div className="join-dock-head"><div><Combine size={18} /><span><strong>{selectedResults.length} קטעים נבחרו</strong><small>זה יהיה סדר החיבור</small></span></div><button type="button" onClick={() => setSelectedResults([])}>נקה</button></div>
         <div className="join-order">{selectedResults.map((reference, index) => <div className="join-chip" key={reference}><b>{index + 1}</b><span>{selectedResultLabel(reference)}</span><button type="button" onClick={() => moveSelectedResult(index, -1)} disabled={index === 0}><ArrowUp size={14} /></button><button type="button" onClick={() => moveSelectedResult(index, 1)} disabled={index === selectedResults.length - 1}><ArrowDown size={14} /></button><button type="button" onClick={() => toggleResult(reference)}><X size={14} /></button></div>)}</div>
@@ -2464,18 +2531,19 @@ function App() {
       <div className="asset-results-tree">
         {(() => {
           const unassigned = displayedResultAssets.filter(asset => !assignmentFor(asset.kind, asset.id))
-          const selectedProjects = libraryProject === 'all' ? library.projects : library.projects.filter(project => project.id === libraryProject)
+          const selectedProjects = libraryProject === 'all' || findQuery ? library.projects : library.projects.filter(project => project.id === libraryProject)
           return <>
-            {(libraryProject === 'all' || libraryProject === 'unassigned') && !!unassigned.length && renderAssetContainer('unassigned', 'ללא פרויקט', unassigned, 'unassigned')}
-            {libraryProject !== 'unassigned' && selectedProjects.map(project => {
+            {(libraryProject === 'all' || libraryProject === 'unassigned' || !!findQuery) && !!unassigned.length && renderAssetContainer('unassigned', 'ללא פרויקט', unassigned, 'unassigned')}
+            {(libraryProject !== 'unassigned' || !!findQuery) && selectedProjects.map(project => {
               const assets = displayedResultAssets.filter(asset => assignmentFor(asset.kind, asset.id)?.project_id === project.id)
+              if (findQuery) return assets.length ? renderProjectResults(project, assets) : null
               return assets.length || libraryProject === project.id || (libraryProject === 'all' && project.folders.length) ? renderProjectResults(project, assets) : null
             })}
           </>
         })()}
       </div>
-      {!bulkMode && jobs.length < jobsTotal && <button type="button" className="history-load-more" onClick={() => { const next = Math.min(jobsTotal, loadedJobsLimitRef.current + 24); setLoadedJobsLimit(next); void load(true, next) }}>Load 24 more · {jobsTotal - jobs.length} remaining</button>}
-      {!visibleSequenceHistory.length && !visibleHistory.length && <div className="empty"><div><Folder size={22}/></div><p>No generated videos are stored in this location.</p></div>}
+      {!findQuery && !bulkMode && jobs.length < jobsTotal && <button type="button" className="history-load-more" onClick={() => { const next = Math.min(jobsTotal, loadedJobsLimitRef.current + 24); setLoadedJobsLimit(next); void load(true, next) }}>Load 24 more · {jobsTotal - jobs.length} remaining</button>}
+      {!findQuery && !visibleSequenceHistory.length && !visibleHistory.length && <div className="empty"><div><Folder size={22}/></div><p>No generated videos are stored in this location.</p></div>}
     </section>}
     <footer>H3 עובד מקומית · החיבור זמין רק ברשת הפרטית שלך</footer>
 

@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import statistics
 from contextlib import contextmanager
@@ -474,6 +475,57 @@ def list_jobs(
           {limit_clause}
         """, tuple(params)).fetchall()
     return [row_dict(r) for r in rows]
+
+
+FIND_LIMIT = 200
+_FIND_FILE = re.compile(r"h3_bridge_([0-9a-f]{6,32})", re.IGNORECASE)
+
+
+def find_terms(text: str) -> list[str]:
+    """Split a search box entry into pieces (issue #98): an output file name ``h3_bridge_<id>_00001_.mp4`` becomes its
+    ID, quotes and brackets are dropped, one-character pieces are ignored unless they are the whole search."""
+    pieces: list[str] = []
+    for token in re.split(r"[\s,;]+", (text or "").strip()):
+        found = _FIND_FILE.search(token)
+        cleaned = found.group(1) if found else token.strip("\"'`()[]<>")
+        if cleaned:
+            pieces.append(cleaned.lower())
+    if len(pieces) > 1:
+        pieces = [piece for piece in pieces if len(piece) > 1]
+    return list(dict.fromkeys(pieces))[:30]
+
+
+def find_jobs(text: str) -> list[dict]:
+    """Jobs where the pieces appear anywhere in the ID, the title/prompt, the output file name or the project and
+    folder name, newest first. Only the jobs matching the MOST pieces are returned: words narrow the search ("sound
+    fix" = jobs with both words), while several pasted IDs still all show (each job matches one of them)."""
+    pieces = find_terms(text)
+    if not pieces:
+        return []
+    with connect() as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        library = {"asset_assignments", "asset_projects", "asset_folders"} <= tables
+        fields = ["j.id", "j.prompt", "COALESCE(j.output_path, '')"]
+        joins = ""
+        if library:
+            fields += ["COALESCE(p.name, '')", "COALESCE(f.name, '')", "COALESCE(a.filename, '')"]
+            joins = """
+              LEFT JOIN asset_assignments a ON a.source_type = 'job' AND a.source_id = j.id
+              LEFT JOIN asset_projects p ON p.id = a.project_id
+              LEFT JOIN asset_folders f ON f.id = a.folder_id"""
+        haystack = " || ' ' || ".join(fields)
+        hits = " + ".join(f"(({haystack}) LIKE ? ESCAPE '!')" for _ in pieces)
+        params = [f"%{piece.replace('!', '!!').replace('%', '!%').replace('_', '!_')}%" for piece in pieces]
+        rows = db.execute(f"""
+          SELECT * FROM (SELECT j.*, ({hits}) AS find_hits FROM jobs j {joins} WHERE j.sequence_id IS NULL)
+          WHERE find_hits > 0
+          ORDER BY find_hits DESC, COALESCE(finished_at, created_at) DESC, created_at DESC LIMIT ?
+        """, (*params, FIND_LIMIT)).fetchall()
+    best = rows[0]["find_hits"] if rows else 0
+    jobs = [row_dict(row) for row in rows if row["find_hits"] == best]
+    for job in jobs:
+        job.pop("find_hits", None)
+    return jobs
 
 
 def count_jobs(*, include_sequence_children: bool = False, statuses: set[str] | None = None) -> int:
