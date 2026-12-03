@@ -69,6 +69,7 @@ WORDS_FRAMES = 124                        # 5.17 s, the only length the lab ran
 WORDS_STRENGTHS = ("0.7", "0.9")          # both approved; 0.9 moves the lips more
 WORDS_MAX_PIXELS = 1664 * 928             # the largest source the lab ran (928x1664 and 1632x928)
 WORDS_LINE_START = (0.3, 4.0)             # seconds; the new line needs room after it in a 5.17 s clip
+WORDS_VOICE_OVERLAP = 0.25                # seconds the new voice plays before the switch (issue #103)
 WORDS_PEOPLE = {"man": "man", "woman": "woman", "person": "person"}
 MAX_LINE, MAX_WHO = 240, 400
 WORDS_CROP, WORDS_FACE_CROP = 1024, 512   # redraw canvas; the tight canvas the three face photos come from
@@ -436,6 +437,7 @@ def words_workflow(options: dict, video_name: str, prefix: str, seed: int) -> di
     words = options["words"]
     start, total = float(words["line_start"]), WORDS_FRAMES / EDIT_FPS
     rest = round(total - start, 4)
+    early = round(start - WORDS_VOICE_OVERLAP, 4)   # where the new voice comes in (line starts are >= 0.3 s)
     point = words.get("face_point")
     track = {"detector": FACE_DETECTOR, "confidence": 0.35, "canvas_mode": "manual", "smooth_window": 21,
              "size_smooth_window": 51, "smooth_method": "gaussian", "size_mode": "per_frame", "identity_track": True,
@@ -522,12 +524,21 @@ def words_workflow(options: dict, video_name: str, prefix: str, seed: int) -> di
             "base_images": ["260", 0], "refined_crops": ["183", 0], "transform": ["163", 1], "masks": ["236", 0],
             "paste_region": "face_only", "mask_dilation": 24, "feather": 24, "colour_match": 1.0, "blend": 1.0,
             "undetected_frames": "fade_out", "feather_scales_with_crop": False}},
-        # sound: the original background throughout + the original voices until the new line + the new voice after
+        # sound: the original background throughout + the original voices until the new line + the new voice, which
+        # already plays WORDS_VOICE_OVERLAP before the switch: H3 sometimes starts the first word a little early and a
+        # hard cut at the switch lost it (issue #103); both voices are near silent there in a quiet moment
         "so": {"class_type": "MelBandRoFormerSampler", "inputs": {"model": ["VM", 0], "audio": ["260", 2]}},
         "sn": {"class_type": "MelBandRoFormerSampler", "inputs": {"model": ["VM", 0], "audio": ["DA", 0]}},
         "v0": {"class_type": "TrimAudioDuration", "inputs": {"audio": ["so", 0], "start_index": 0.0, "duration": start}},
-        "v1": {"class_type": "TrimAudioDuration", "inputs": {"audio": ["sn", 0], "start_index": start, "duration": rest}},
-        "vc": {"class_type": "AudioConcat", "inputs": {"audio1": ["v0", 0], "audio2": ["v1", 0], "direction": "after"}},
+        "om": {"class_type": "AudioAdjustVolume", "inputs": {"audio": ["so", 0], "volume": -100}},
+        "o1": {"class_type": "TrimAudioDuration", "inputs": {"audio": ["om", 0], "start_index": start, "duration": rest}},
+        "vo": {"class_type": "AudioConcat", "inputs": {"audio1": ["v0", 0], "audio2": ["o1", 0], "direction": "after"}},
+        "nm": {"class_type": "AudioAdjustVolume", "inputs": {"audio": ["sn", 0], "volume": -100}},
+        "n0": {"class_type": "TrimAudioDuration", "inputs": {"audio": ["nm", 0], "start_index": 0.0, "duration": early}},
+        "v1": {"class_type": "TrimAudioDuration", "inputs": {"audio": ["sn", 0], "start_index": early,
+                                                             "duration": round(total - early, 4)}},
+        "vn": {"class_type": "AudioConcat", "inputs": {"audio1": ["n0", 0], "audio2": ["v1", 0], "direction": "after"}},
+        "vc": {"class_type": "AudioMerge", "inputs": {"audio1": ["vo", 0], "audio2": ["vn", 0], "merge_method": "add"}},
         "mx": {"class_type": "AudioMerge", "inputs": {"audio1": ["so", 1], "audio2": ["vc", 0], "merge_method": "add"}},
         "193": {"class_type": "CreateVideo", "inputs": {"images": ["191", 0], "audio": ["mx", 0],
                                                         "fps": float(EDIT_FPS)}},
