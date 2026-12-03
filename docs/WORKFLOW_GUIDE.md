@@ -690,7 +690,7 @@ Recipe (lab D:/h3-omnilab/tests/swap_redub, approved by the user on two scenes):
 | Face redraw | H3 Face Refine track + 1024 canvas, SAM 3.1 face mask, Singularity Pruned v1.3 int8 + People + Turbo v4, int8 attention, T8 Dual-Clock beta 12/3, 8 steps cut to 0.7 or 0.9, tiled decode, stitched back | the whole face in one render; masking the eyes out or pasting the original eyes back never blended ("looks like shit") |
 | Face pictures | three tight crops of the person from the clip (frames 6, 62, 118) | one photo copied that frame's look-down eyes; no photo changed the person |
 | Voice | MelBandRoFormer vocals of the part being replaced as the H3 voice reference, audio stream starting from silence, prompt: "exactly the voice from <Audio 1>, only the words are new" | a voice from another clip "doesn't sound like her"; the stronger wording made the voice right |
-| Sound | the original background for the whole clip + the original voices until the start + the new voice after | H3's whole new soundtrack had quieter zaps and noise; a fixed switch cut a line that started early |
+| Sound | the original background for the whole clip + the original voices until the start + the new voice from 0.25 s before the start (both overlap for that moment) | H3's whole new soundtrack had quieter zaps and noise; a hard switch at the start cut the first word when H3 began it a little early ("So" lost in 44fe0711 and 1abb584a, back with the overlap on the same seed; issue #103) |
 | Polish | none (no VOSR2) | the same look in 5.8 min instead of 13.4 (VOSR2 alone took 7.5 min at 1024) |
 
 | Lab run | Source | Time | Verdict |

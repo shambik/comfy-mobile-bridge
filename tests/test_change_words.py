@@ -6,8 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend.db import connect
-from backend.video_edit import (WORDS_FACE_FRAMES, WORDS_NODE_CLASSES, edit_input_command, edit_node_classes,
-                                edit_required_files, edit_title, edit_workflow, plan_edit)
+from backend.video_edit import (EDIT_FPS, WORDS_FACE_FRAMES, WORDS_FRAMES, WORDS_NODE_CLASSES, edit_input_command,
+                                edit_node_classes, edit_required_files, edit_title, edit_workflow, plan_edit)
 from test_post_process import ApiBase  # noqa: E402  (tests/ is on the path under discover)
 
 WIDE = {"width": 1632, "height": 928, "fps": 24.0, "frames": 124, "duration": 5.17, "audio": True}
@@ -81,9 +81,15 @@ class ChangeWordsWorkflowTests(unittest.TestCase):
         self.assertEqual([by_id[f"P{i}a"]["batch_index"] for i in range(3)], list(WORDS_FACE_FRAMES))
         # the person's own voice = vocals of the part being replaced; audio stream starts from silence
         self.assertEqual((by_id["VT"]["start_index"], by_id["RS"]["volume"], by_id["251"]["value"]), (1.3, -100, 1.0))
-        # sound: original background + original voices until 1.3 s + new voice after
+        # sound: original background + original voices until 1.3 s + the new voice from 1.05 s (0.25 s overlap, #103)
         self.assertEqual(by_id["v0"]["duration"], 1.3)
-        self.assertEqual(by_id["v1"]["start_index"], 1.3)
+        self.assertEqual((by_id["o1"]["start_index"], by_id["om"]["volume"]), (1.3, -100))
+        self.assertEqual((by_id["n0"]["duration"], by_id["nm"]["volume"]), (1.05, -100))
+        self.assertEqual(by_id["v1"]["start_index"], 1.05)
+        total = WORDS_FRAMES / EDIT_FPS
+        self.assertAlmostEqual(by_id["v0"]["duration"] + by_id["o1"]["duration"], total, places=3)
+        self.assertAlmostEqual(by_id["n0"]["duration"] + by_id["v1"]["duration"], total, places=3)
+        self.assertEqual((by_id["vc"]["audio1"], by_id["vc"]["audio2"]), (["vo", 0], ["vn", 0]))
         self.assertEqual((by_id["mx"]["audio1"], by_id["193"]["audio"]), (["so", 1], ["mx", 0]))
         self.assertEqual(by_id["183"]["tile_size"], 512)   # tiled decode (one piece stalled at 1024 in the lab)
         self.assertNotIn("VOSR2Upscale", classes)
