@@ -15,6 +15,7 @@ used from a phone over Tailscale. Tuned for an RTX 3080 with 10 GB of VRAM.
 4. `.agents/skills/h3-mobile-bridge-codebase/SKILL.md` before code changes.
 5. `.agents/skills/git-standards/SKILL.md` before any Git operation.
 6. `docs/ltx-2.5-ia2v-workflow.md` before changing anything LTX.
+7. `docs/APPROVED_LOOKS.md` before writing prompts or choosing a recipe for any realistic render.
 
 ## Working rules
 
