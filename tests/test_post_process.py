@@ -239,14 +239,29 @@ class VisualEnhancerPlanTests(unittest.TestCase):
     def test_finish_crops_and_keeps_the_source_sound(self):
         options = plan_post_process(SHOT, "upscale", "rtx", 2560)
         command = visual_enhancer_finish_command(options, Path("r.mp4"), Path("s.mp4"), Path("o.mp4"))
-        self.assertIn("crop=2560:1440:(iw-2560)/2:(ih-1440)/2,setsar=1", command)
+        vf = command[command.index("-vf") + 1]
+        self.assertTrue(vf.endswith("crop=2560:1440:(iw-2560)/2:(ih-1440)/2,setsar=1"))
+        # Issue #108: VE ran with spare frames; exactly the source's frames come back, the last held if VE was short.
+        frames = options["source_frames"]
+        self.assertTrue(vf.startswith(f"tpad=stop_mode=clone:stop=8,trim=end_frame={frames},"))
+        self.assertEqual(command[command.index("-frames:v") + 1], str(frames))
         self.assertEqual(command[command.index("-crf") + 1], "12")
         self.assertIn("1:a:0", command)
         self.assertEqual(command[command.index("-c:a") + 1], "copy")
+        self.assertNotIn("-shortest", command)
         silent = visual_enhancer_finish_command({**options, "audio": False}, Path("r.mp4"), Path("s.mp4"),
                                                 Path("o.mp4"))
         self.assertNotIn("s.mp4", silent)
         self.assertNotIn("-c:a", silent)
+
+    def test_spare_frames_play_the_end_backwards(self):
+        from backend.post_process import spare_frames_command
+        graph = spare_frames_command(Path("s.mp4"), Path("o.mp4"), 121, 24.0)
+        self.assertIn("trim=start_frame=112:end_frame=120,setpts=PTS-STARTPTS,reverse",
+                      graph[graph.index("-filter_complex") + 1])
+        self.assertEqual(graph[graph.index("-frames:v") + 1], "129")
+        short = spare_frames_command(Path("s.mp4"), Path("o.mp4"), 5, 24.0)
+        self.assertIn("tpad=stop_mode=clone:stop=8", short[short.index("-filter_complex") + 1])
 
 
 class WorkflowTests(unittest.TestCase):
@@ -444,14 +459,15 @@ class UploadTests(ApiBase):
         self.assertEqual(list(self.input.iterdir()), [])
 
     def test_upload_takes_h3_detail(self):
-        # Issue #69: H3 detail on an uploaded video: 30 fps -> 24 fps, 17n+5 frames, neutral prompt, typed prompt.
+        # Issue #69: H3 detail on an uploaded video: 30 fps -> 24 fps, padded to 17n+5 frames (issue #108), neutral prompt.
         clip = self.root / "phone30.mp4"
         make_clip(clip, 640, 360, 30, 2)
         response = self.upload(clip, {"operation": "upscale", "method": "h3detail", "detail": "s45"})
         self.assertEqual(response.status_code, 200, response.text)
         options = response.json()["options"]
         self.assertEqual((options["method"], options["chain"], options["fps"], options["frames"], options["width"]),
-                         ("h3detail", "pika", 24.0, 39, 640))
+                         ("h3detail", "pika", 24.0, 56, 640))
+        self.assertEqual(options["out_frames"], 48)
         self.assertTrue(options["prompt"])
         with connect() as db:
             row = dict(db.execute("SELECT * FROM jobs WHERE id=?", (response.json()["created"][0],)).fetchone())
@@ -679,7 +695,8 @@ class PostJobsTableTests(unittest.TestCase):
 
 # --- RTX VSR + H3 detail (issue #50) -----------------------------------------------------------------------------
 from backend.post_process import (H3_DETAIL, H3_DETAIL_LEVELS, h3_detail_chain, h3_detail_frames,  # noqa: E402
-                                  h3_detail_input_command, h3_detail_workflow, plan_h3_detail, post_required_files)
+                                  h3_detail_input_command, h3_detail_trim_command, h3_detail_workflow, plan_h3_detail,
+                                  post_required_files)
 
 RTX_1920 = {"width": 1920, "height": 1080, "fps": 24.0, "frames": 124, "duration": 5.167, "audio": True}
 PIKA_OPENING = {"id": "orig", "engine": "pika", "workflow_variant": "direct", "mode": "opening",
@@ -703,29 +720,31 @@ class H3DetailPlanTests(unittest.TestCase):
             got, note = h3_detail_chain(source)
             self.assertEqual((got, bool(note)), (chain, noted), source)
 
-    def test_frames_snap_down_to_17n_plus_5(self):
-        for frames, keep in ((124, 124), (362, 362), (360, 345), (117, 107), (243, 243), (4, 0)):
-            self.assertEqual(h3_detail_frames(frames), keep)
+    def test_frames_pad_up_to_17n_plus_5(self):
+        # Issue #108: the clip is padded up to H3's length and trimmed back, instead of losing its end.
+        for frames, padded in ((124, 124), (362, 362), (360, 362), (117, 124), (121, 124), (243, 243), (5, 5), (4, 0)):
+            self.assertEqual(h3_detail_frames(frames), padded)
 
     def test_plan_accepts_any_clip_with_warnings(self):
         options = plan_h3_detail({**RTX_1920, "frames": 360, "duration": 15.0}, PIKA_OPENING, "s45")
-        self.assertEqual((options["method"], options["chain"], options["frames"], options["trimmed_frames"],
-                          options["sigmas"], options["width"], options["height"], options["warnings"]),
-                         (H3_DETAIL, "pika", 345, 15, "0.45, 0.2, 0.0", 1920, 1080, []))
+        self.assertEqual((options["method"], options["chain"], options["frames"], options["out_frames"],
+                          options["pad_frames"], options["trimmed_frames"], options["sigmas"], options["width"],
+                          options["height"], options["warnings"]),
+                         (H3_DETAIL, "pika", 362, 360, 2, 0, "0.45, 0.2, 0.0", 1920, 1080, []))
         self.assertEqual(options["original_job_id"], "orig")
         portrait = plan_h3_detail({**RTX_1920, "width": 1080, "height": 1920, "frames": 117},
                                   {"id": "o", "engine": "turbo", "turbo_profile": "v4", "mode": "lip_sync"}, "s75x3")
         self.assertEqual((portrait["frames"], portrait["chain"], portrait["sigmas"]),
-                         (107, "turbo_v4", "0.75, 0.5, 0.25, 0.0"))
+                         (124, "turbo_v4", "0.75, 0.5, 0.25, 0.0"))
         # User decision 2026-11-24 (issue #69): what used to be refused is now accepted, with warnings.
         big = plan_h3_detail({**RTX_1920, "width": 2560, "height": 1440}, PIKA_OPENING, "s45")
         self.assertEqual((big["width"], big["height"], len(big["warnings"])), (2560, 1440, 1))
         smooth = plan_h3_detail({**RTX_1920, "fps": 48.0, "frames": 248, "duration": 5.167}, PIKA_OPENING, "s45")
         self.assertEqual((smooth["fps"], smooth["frames"], smooth["convert_fps"]), (24.0, 124, True))
         self.assertTrue(any("24 fps" in text for text in smooth["warnings"]))
-        self.assertEqual(plan_h3_detail({**RTX_1920, "frames": 100}, PIKA_OPENING, "s45")["frames"], 90)
+        self.assertEqual(plan_h3_detail({**RTX_1920, "frames": 100}, PIKA_OPENING, "s45")["frames"], 107)
         long = plan_h3_detail({**RTX_1920, "frames": 610, "duration": 25.4}, PIKA_OPENING, "s45")
-        self.assertEqual((long["frames"], len(long["warnings"])), (600, 1))
+        self.assertEqual((long["frames"], long["out_frames"], len(long["warnings"])), (617, 610, 1))
         upload = plan_h3_detail({**RTX_1920, "width": 1280, "height": 720}, None, "s30")
         self.assertEqual((upload["chain"], upload["original_job_id"]), ("pika", None))
         self.assertTrue(upload["prompt"])                                       # the neutral default prompt
@@ -739,15 +758,50 @@ class H3DetailPlanTests(unittest.TestCase):
     def test_other_frame_rates_are_converted(self):
         options = plan_h3_detail({**RTX_1920, "fps": 30.0, "frames": 150, "duration": 5.0}, PIKA_OPENING, "s45")
         command = h3_detail_input_command(options, Path("in.mp4"), Path("out.mp4"))
-        self.assertEqual(command[command.index("-vf") + 1], "fps=24")
-        self.assertEqual(command[command.index("-frames:v") + 1], "107")
+        self.assertTrue(command[command.index("-filter_complex") + 1].startswith("[0:v]fps=24,trim=end_frame=120"))
+        self.assertEqual((options["out_frames"], command[command.index("-frames:v") + 1]), (120, "124"))
 
-    def test_input_is_trimmed_with_its_sound(self):
+    def test_input_is_padded_with_its_sound(self):
+        # Issue #108: 360 frames are padded with their last 2 frames played backwards to 362, the sound with silence.
         options = plan_h3_detail({**RTX_1920, "frames": 360}, PIKA_OPENING, "s30")
         command = h3_detail_input_command(options, Path("in.mp4"), Path("out.mp4"))
-        self.assertEqual(command[command.index("-frames:v") + 1], "345")
-        self.assertEqual(command[command.index("-t") + 1], f"{345 / 24:.6f}")
+        graph = command[command.index("-filter_complex") + 1]
+        self.assertIn("trim=start_frame=357:end_frame=359,setpts=PTS-STARTPTS,reverse", graph)
+        self.assertIn("[0:a]apad[a]", graph)
+        self.assertEqual(command[command.index("-frames:v") + 1], "362")
+        self.assertEqual(command[command.index("-t") + 1], f"{362 / 24:.6f}")
         self.assertIn("aac", command)
+
+    def test_silent_input_gets_a_silent_track(self):
+        options = plan_h3_detail({**RTX_1920, "frames": 121, "audio": False}, PIKA_OPENING, "s45")
+        command = h3_detail_input_command(options, Path("in.mp4"), Path("out.mp4"))
+        self.assertIn("anullsrc=channel_layout=stereo:sample_rate=48000", command)
+        self.assertEqual(command[command.index("-frames:v") + 1], "124")
+        trim = h3_detail_trim_command(options, Path("d.mp4"), Path("o.mp4"))
+        self.assertEqual(trim[trim.index("-frames:v") + 1], "121")
+        self.assertIn("-an", trim)
+
+    def test_frame_counts_survive_a_real_run(self):
+        """FFmpeg proof: a 121-frame clip padded to 124 for H3 and trimmed back has 121 frames (issue #108)."""
+        import shutil
+        import subprocess
+        import tempfile
+        if not shutil.which("ffmpeg"):
+            self.skipTest("FFmpeg is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            src, padded, back = Path(tmp, "s.mp4"), Path(tmp, "p.mp4"), Path(tmp, "b.mp4")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+                            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "121",
+                            "-t", f"{121 / 24:.6f}", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                            str(src)], check=True)
+            options = plan_h3_detail({**RTX_1920, "width": 320, "height": 180, "frames": 121,
+                                      "duration": 121 / 24}, PIKA_OPENING, "s45")
+            subprocess.run(h3_detail_input_command(options, src, padded), check=True)
+            subprocess.run(h3_detail_trim_command(options, padded, back), check=True)
+            count = lambda path: int(subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+                 "stream=nb_read_frames", "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout)
+            self.assertEqual((count(padded), count(back)), (124, 121))
 
 
 class H3DetailWorkflowTests(unittest.TestCase):
@@ -822,8 +876,8 @@ class H3DetailApiTests(ApiBase):
         options = json.loads(row["post_options_json"])
         self.assertEqual((row["engine"], row["workflow_variant"], row["width"], row["height"]),
                          ("post", "h3detail", 1920, 1080))
-        self.assertEqual((options["frames"], options["trimmed_frames"], options["source_job_id"],
-                          options["original_job_id"], options["chain"]), (345, 15, "rtx", "orig", "pika"))
+        self.assertEqual((options["frames"], options["out_frames"], options["trimmed_frames"], options["source_job_id"],
+                          options["original_job_id"], options["chain"]), (362, 360, 0, "rtx", "orig", "pika"))
         self.assertEqual(options["prompt"], "A laundromat, two friends fold clothes.")
         self.assertTrue((self.input / row["input_name"]).is_file())
 

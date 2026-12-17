@@ -33,7 +33,7 @@ from .video_edit import H3_EDIT, edit_workflow
 from .post_process import (H3_DETAIL, VISUAL_ENHANCER_TIMEOUT_SECONDS, chunk_cut_command, chunk_join_command,
                            chunk_keep, decimate_command, h3_detail_workflow, needs_rate_step, post_node_classes, post_required_files,
                            post_process_workflow, uses_visual_enhancer, visual_enhancer_command,
-                           visual_enhancer_finish_command)
+                           visual_enhancer_finish_command, spare_frames_command, h3_detail_trim_command)
 from .workflows import (long_take_info, long_take_saved_count, long_take_saved_parts, long_take_start_clip, graph_spec_workflow, official_ltx_template_workflow, workflow_node_values, apply_attention_mode, apply_steady_memory, attention_node_classes, steady_memory_needed, STEADY_MEMORY_NODE,
                         apply_int8_decode, int8_decode_needed,
                         fused_sla_audio_lock_workflow, ltx_lipsync_workflow,
@@ -1600,6 +1600,10 @@ class QueueWorker:
                 raise RuntimeError("ComfyUI completed but no MP4 was found")
             if long_take and cut_breaks:
                 await self._trim_cutback_heads(video, long_take, part_cuts, skin_options or {})
+            if (job["engine"] == "post" and post_options and post_options.get("method") == H3_DETAIL
+                    and post_options.get("pad_frames")):
+                # Issue #108: H3 ran on the clip padded up to 17n+5 frames; cut the padding off again.
+                await self._trim_h3_detail_output(video, post_options)
             if job["engine"] == "post" and post_options and needs_rate_step(post_options):
                 # RIFE 60 fps (issue #52): the graph made 120 fps; keep every second frame, on the CPU.
                 await self._decimate_output(video, post_options)
@@ -1733,6 +1737,19 @@ class QueueWorker:
         prepared, _ = await asyncio.to_thread(prepare_reference, frame, "layout", None, INPUT)
         frame.unlink(missing_ok=True)
         return prepared.name, source_part
+
+    @staticmethod
+    async def _trim_h3_detail_output(video, options: dict):
+        """Replace the padded H3 detail clip by its first `out_frames` frames, in place (issue #108)."""
+        video = Path(video)
+        part = video.with_name(video.stem + "_trimmed_part.mp4")
+        out = await asyncio.to_thread(subprocess.run, h3_detail_trim_command(options, video, part),
+                                      capture_output=True, text=True, timeout=900)
+        if out.returncode or not part.is_file():
+            part.unlink(missing_ok=True)
+            raise RuntimeError("Could not trim the H3 detail clip back to its length: "
+                               + (out.stderr.strip().splitlines() or ["unknown"])[-1])
+        part.replace(video)
 
     @staticmethod
     async def _decimate_output(video, options: dict):
@@ -1912,7 +1929,17 @@ class QueueWorker:
         work.mkdir(parents=True)
         rendered = work / "rendered.mp4"
         output = OUTPUT / f"{prefix}_00001_.mp4"
-        command = visual_enhancer_command(VISUAL_ENHANCER_CLI, options, source, rendered)
+        ve_source = source
+        if options["method"] == "rtx" and options.get("source_frames"):
+            # Issue #108: RTX VSR can drop the last frames; it gets spare frames, trimmed off in the finishing pass.
+            ve_source = work / "with_spare_frames.mp4"
+            pad = await asyncio.to_thread(
+                subprocess.run, spare_frames_command(source, ve_source, int(options["source_frames"]),
+                                                     float(options.get("source_fps") or 24)),
+                capture_output=True, text=True, timeout=600)
+            if pad.returncode or not ve_source.is_file():
+                raise RuntimeError("Adding spare frames for RTX VSR failed: " + pad.stderr.strip()[-800:])
+        command = visual_enhancer_command(VISUAL_ENHANCER_CLI, options, ve_source, rendered)
         runtime = {
             "job": {"mode": job["mode"], "engine": job["engine"], "method": options["method"],
                     "width": job["width"], "height": job["height"], "duration": job["duration"],

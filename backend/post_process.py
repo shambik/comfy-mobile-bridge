@@ -39,6 +39,9 @@ METHOD_LABELS = {"rife": "RIFE 4.26", "film": "FILM", "lanczos": "Lanczos", "gan
 # Methods the worker runs through Visual Enhancer's VE_CLI.exe instead of a ComfyUI graph.
 VISUAL_ENHANCER_METHODS = ("rtx", "fsr3")
 VISUAL_ENHANCER_TIMEOUT_SECONDS = 15 * 60  # the lab runs took 5-19 s; a hung run must not hold the queue
+# Issue #108: RTX VSR can drop the last 1-4 frames (Kage 2026-12-16: 117 and 120 of 121). It runs on the clip plus this
+# many spare frames (its last frames played backwards, so the motion carries on) and is trimmed back to the exact count.
+RTX_SPARE_FRAMES = 8
 
 # RIFE and FSR 3 also smooth upscaled clips (issue #41): whole 2560x1440 shots in the lab took RIFE 37-47 s at 2.3 GB
 # and FSR 3 13-16 s at 1.5 GB. FILM stays at 1632x928 (at 2560x1456 it used 9.8 GB plus 4 GB of shared memory).
@@ -419,19 +422,47 @@ def visual_enhancer_command(cli: Path, options: dict, source: Path, output: Path
             "--json"]
 
 
+def spare_frames_command(source: Path, out: Path, frames: int, fps: float, spare: int = RTX_SPARE_FRAMES) -> list[str]:
+    """FFmpeg command for `frames` frames of the clip followed by `spare` spare frames: its last frames played backwards
+    (the last frame held when the clip is too short for that), video only, at the clip's own rate (issue #108)."""
+    rate = f"{float(fps):g}"
+    spare = max(0, int(spare))
+    if spare and frames - 1 >= spare:
+        graph = (f"[0:v]trim=end_frame={frames},setpts=PTS-STARTPTS,split[a][b];"
+                 f"[b]trim=start_frame={frames - 1 - spare}:end_frame={frames - 1},setpts=PTS-STARTPTS,reverse[r];"
+                 f"[a][r]concat=n=2:v=1:a=0,setpts=N/({rate})/TB[v]")
+    else:
+        graph = (f"[0:v]trim=end_frame={frames},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop={spare},"
+                 f"setpts=N/({rate})/TB[v]")
+    return ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-filter_complex", graph, "-map", "[v]", "-an",
+            "-r", rate, "-fps_mode", "cfr", "-frames:v", str(frames + spare),
+            "-c:v", "libx264", "-crf", "10", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(out)]
+
+
 def visual_enhancer_finish_command(options: dict, rendered: Path, source: Path, output: Path) -> list[str]:
     """Crop to the target size, encode like SaveVideo (H.264 CRF 12) and copy the source's original sound.
 
-    VE re-encodes the sound at a lower bitrate, so its audio track is dropped in favour of the source's.
+    VE re-encodes the sound at a lower bitrate, so its audio track is dropped in favour of the source's. RTX VSR ran on
+    the clip plus spare frames (issue #108): the result is trimmed back to exactly the source's frames, holding the last
+    frame if VE still came back short.
     """
     width, height = options["width"], options["height"]
+    vf = f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1"
+    frames = int(options.get("source_frames") or 0)
+    exact = options["method"] == "rtx" and frames > 0
+    rate = f"{float(options.get('source_fps') or options.get('fps') or 24):g}"
+    if exact:
+        vf = f"tpad=stop_mode=clone:stop={RTX_SPARE_FRAMES},trim=end_frame={frames},setpts=N/({rate})/TB," + vf
     command = ["ffmpeg", "-v", "error", "-y", "-i", str(rendered)]
     if options.get("audio"):
         command += ["-i", str(source)]
-    command += ["-map", "0:v:0", "-vf", f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1",
-                "-c:v", "libx264", "-crf", "12", "-preset", "medium", "-pix_fmt", "yuv420p"]
+    command += ["-map", "0:v:0", "-vf", vf]
+    if exact:
+        command += ["-r", rate, "-fps_mode", "cfr", "-frames:v", str(frames)]
+    command += ["-c:v", "libx264", "-crf", "12", "-preset", "medium", "-pix_fmt", "yuv420p"]
     if options.get("audio"):
-        command += ["-map", "1:a:0", "-c:a", "copy", "-shortest"]
+        command += ["-map", "1:a:0", "-c:a", "copy"]
+        command += ["-t", f"{frames / float(rate):.6f}"] if exact else ["-shortest"]
     return [*command, "-movflags", "+faststart", str(output)]
 
 
@@ -541,8 +572,9 @@ def h3_detail_chain(source: dict | None) -> tuple[str, str]:
 
 
 def h3_detail_frames(frames: int) -> int:
-    """H3 needs 17n+5 frames: the most such frames that fit (the end of the clip is trimmed)."""
-    return (frames - 5) // 17 * 17 + 5 if frames >= 5 else 0
+    """H3 needs 17n+5 frames: the fewest such frames that hold the whole clip. Issue #108: the clip is padded up to it
+    (its last frames played backwards) and the result trimmed back, instead of losing its end (121 -> 107 frames)."""
+    return -(-(frames - 5) // 17) * 17 + 5 if frames >= 5 else 0
 
 
 def h3_detail_warnings(width: int, height: int, frames: int, fps: float, note: str = "") -> list[str]:
@@ -570,7 +602,7 @@ def plan_h3_detail(clip: dict, original: dict | None, level: str | None, prompt:
     width, height, fps = clip["width"], clip["height"], float(clip["fps"] or H3_DETAIL_FPS)
     convert = abs(fps - H3_DETAIL_FPS) > 0.01
     frames = round(float(clip["duration"]) * H3_DETAIL_FPS) if convert else int(clip["frames"])
-    keep = h3_detail_frames(frames)
+    keep = h3_detail_frames(frames)   # padded length H3 runs at; the result is trimmed back to `frames`
     if keep < 5:
         raise ValueError("The clip is too short for H3 (it needs at least 5 frames)")
     text = (prompt or "").strip() or ((original or {}).get("prompt") or "").strip() or H3_DETAIL_DEFAULT_PROMPT
@@ -580,19 +612,44 @@ def plan_h3_detail(clip: dict, original: dict | None, level: str | None, prompt:
             "source_width": width, "source_height": height, "source_frames": int(clip["frames"]),
             "source_fps": round(fps, 3), "source_duration": round(float(clip["duration"]), 3),
             "audio": bool(clip["audio"]), "width": width, "height": height, "fps": H3_DETAIL_FPS, "frames": keep,
-            "trimmed_frames": frames - keep, "convert_fps": convert, "long_side": max(width, height),
+            "out_frames": frames, "pad_frames": keep - frames, "trimmed_frames": 0, "convert_fps": convert, "long_side": max(width, height),
             "crop_percent": 0.0, "warnings": h3_detail_warnings(width, height, keep, fps, note)}
 
 
 def h3_detail_input_command(options: dict, source: Path, out: Path) -> list[str]:
-    """Copy the clip for the job at 24 fps, trimmed to the 17n+5 frames H3 takes (sound cut to the same length)."""
+    """Copy the clip for the job at 24 fps, padded up to the 17n+5 frames H3 takes (issue #108): the clip's frames, then
+    its last frames played backwards (the last frame held when the clip is too short for that). The sound is padded
+    with silence to the same length; a clip without sound gets a silent track, because the graph encodes the sound too."""
     frames, fps = options["frames"], float(options["fps"])
+    keep = int(options.get("out_frames") or frames)
+    pad = frames - keep
+    rate = f"{fps:g}"
+    head = f"[0:v]{'fps=' + rate + ',' if options.get('convert_fps') else ''}trim=end_frame={keep},setpts=PTS-STARTPTS"
+    if pad <= 0:
+        graph = f"{head},setpts=N/({rate})/TB[v]"
+    elif keep - 1 >= pad:
+        graph = (f"{head},split[a][b];[b]trim=start_frame={keep - 1 - pad}:end_frame={keep - 1},"
+                 f"setpts=PTS-STARTPTS,reverse[r];[a][r]concat=n=2:v=1:a=0,setpts=N/({rate})/TB[v]")
+    else:
+        graph = f"{head},tpad=stop_mode=clone:stop={pad},setpts=N/({rate})/TB[v]"
     command = ["ffmpeg", "-v", "error", "-y", "-i", str(source)]
-    if options.get("convert_fps"):
-        command += ["-vf", f"fps={fps:g}"]
-    command += ["-frames:v", str(frames), "-t", f"{frames / fps:.6f}",
-                "-c:v", "libx264", "-crf", "8", "-preset", "medium", "-pix_fmt", "yuv420p"]
-    command += ["-c:a", "aac", "-b:a", "320k"] if options.get("audio") else ["-an"]
+    if options.get("audio"):
+        graph += ";[0:a]apad[a]"
+    else:
+        command += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+    command += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]" if options.get("audio") else "1:a",
+                "-r", rate, "-fps_mode", "cfr", "-frames:v", str(frames), "-t", f"{frames / fps:.6f}",
+                "-c:v", "libx264", "-crf", "8", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "320k"]
+    return [*command, "-movflags", "+faststart", str(out)]
+
+
+def h3_detail_trim_command(options: dict, video: Path, out: Path) -> list[str]:
+    """Issue #108: the detailed clip back to the source's own frame count (the padded frames cut off), sound kept."""
+    frames, fps = int(options.get("out_frames") or options["frames"]), float(options["fps"])
+    command = ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-map", "0:v:0", "-vf",
+               f"trim=end_frame={frames},setpts=N/({fps:g})/TB", "-r", f"{fps:g}", "-fps_mode", "cfr",
+               "-frames:v", str(frames), "-c:v", "libx264", "-crf", "12", "-preset", "medium", "-pix_fmt", "yuv420p"]
+    command += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "320k", "-t", f"{frames / fps:.6f}"] if options.get("audio") else ["-an"]
     return [*command, "-movflags", "+faststart", str(out)]
 
 
