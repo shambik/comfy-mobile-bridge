@@ -32,9 +32,10 @@ const METHODS: Record<PostOperation, { id: string; label: string; detail: string
     { id: 'lanczos', label: 'Lanczos', detail: 'מהיר · כ־25 שניות לשוט · מגדיל בלי להמציא פרטים' },
     { id: 'gan', label: 'Real-ESRGAN ×2', detail: 'כ־4 דקות לשוט · מחדד קצוות ומרקמים' },
     { id: 'rtx', label: 'RTX VSR', detail: 'הכי מהיר · כ־12 שניות לשוט · עור טבעי · Visual Enhancer', visualEnhancer: true },
+    { id: 'ltxup', label: 'LTX ×2 + ליטוש', detail: 'מצייר מחדש בד, חוטים ומרקמים · משנה פנים · כ־4 דקות לכל 5 שניות · 1920' },
   ],
 }
-export const POST_METHOD_LABELS: Record<string, string> = { rife: 'RIFE 4.26', film: 'FILM', lanczos: 'Lanczos', gan: 'Real-ESRGAN ×2', rtx: 'RTX VSR', fsr3: 'FSR 3', h3detail: 'H3 detail' }
+export const POST_METHOD_LABELS: Record<string, string> = { rife: 'RIFE 4.26', film: 'FILM', lanczos: 'Lanczos', gan: 'Real-ESRGAN ×2', rtx: 'RTX VSR', fsr3: 'FSR 3', h3detail: 'H3 detail', ltxup: 'LTX ×2 + refine' }
 // RTX VSR + H3 detail (issue #50): a short H3 pass with the original clip's prompt and model. Only the strengths the
 // lab tested on the RTX 3080 (all rated good); the server enforces the same list and the tested sources.
 const H3_DETAIL_LEVELS = [
@@ -43,6 +44,11 @@ const H3_DETAIL_LEVELS = [
   { id: 's60', label: 'חזק · 0.60', detail: 'יותר פרטים · העור מתחיל להיראות מטופל' },
   { id: 's60x3', label: 'חזק · 0.60 · 3 צעדים', detail: 'קצת יותר חד מ־2 צעדים' },
   { id: 's75x3', label: 'הכי חזק · 0.75 · 3 צעדים', detail: 'הכי חד · דוגמאות צבועות מתחילות להשתנות' },
+]
+// LTX x2 + refine (issue #111): the lab's generative upscaler (Kage fabric shots). 0.80 = the approved finals.
+const LTX_LEVELS = [
+  { id: 's80', label: '0.80 · 3 צעדים', detail: 'מומלץ · מה ששימש בקליפ Kage על שוטים של בד' },
+  { id: 's72', label: '0.725 · 2 צעדים', detail: 'קרוב יותר למקור · קצת רך יותר' },
 ]
 // User decision 2026-11-24 (issue #69): H3 detail on every finished video, no conditions; the sheet warns instead.
 export function canAddH3Detail(job: { status?: string; video_url?: string | null }) {
@@ -106,6 +112,7 @@ export function PostProcessSheet({ job, operation: initialOperation, csrf, visua
   const [method, setMethod] = useState(detailSheet ? 'h3detail' : METHODS[initialOperation === 'detail' ? 'upscale' : initialOperation][0].id)
   const [detailLevel, setDetailLevel] = useState('s45')
   const [detailPrompt, setDetailPrompt] = useState('')
+  const [ltxLevel, setLtxLevel] = useState('s80')
   const [fpsTarget, setFpsTarget] = useState(0)
   const [longSide, setLongSide] = useState(2560)
   const [file, setFile] = useState<File | null>(null)
@@ -138,6 +145,7 @@ export function PostProcessSheet({ job, operation: initialOperation, csrf, visua
     if (next !== 'detail') { setOperation(next); setMethod(METHODS[next][0].id) }
   }
   const showRates = operation === 'interpolate' && method === 'rife' && !detailSheet
+  const ltxSheet = !detailSheet && operation === 'upscale' && method === 'ltxup'
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -149,6 +157,7 @@ export function PostProcessSheet({ job, operation: initialOperation, csrf, visua
         response = await fetch(`/api/jobs/${job.id}/post-process`, {
           method: 'POST', headers: { 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' },
           body: JSON.stringify(detailSheet ? { operation: 'upscale', method: 'h3detail', detail: detailLevel, prompt: detailPrompt.trim() || null }
+            : ltxSheet ? { operation: 'upscale', method: 'ltxup', detail: ltxLevel, prompt: detailPrompt.trim() || null }
             : { operation, method, long_side: operation === 'upscale' ? longSide : null, fps_target: showRates && fpsTarget ? fpsTarget : null }),
         })
       } else {
@@ -157,7 +166,8 @@ export function PostProcessSheet({ job, operation: initialOperation, csrf, visua
         form.append('operation', detailSheet ? 'upscale' : operation)
         form.append('method', detailSheet ? 'h3detail' : method)
         if (detailSheet) { form.append('detail', detailLevel); if (detailPrompt.trim()) form.append('prompt', detailPrompt.trim()) }
-        if (operation === 'upscale') form.append('long_side', String(longSide))
+        if (ltxSheet) { form.append('detail', ltxLevel); if (detailPrompt.trim()) form.append('prompt', detailPrompt.trim()) }
+        if (operation === 'upscale' && !ltxSheet) form.append('long_side', String(longSide))
         if (showRates && fpsTarget) form.append('fps_target', String(fpsTarget))
         response = await fetch('/api/post-process', { method: 'POST', headers: { 'X-CSRF-Token': csrf }, body: form })
       }
@@ -207,7 +217,13 @@ export function PostProcessSheet({ job, operation: initialOperation, csrf, visua
           <strong dir="ltr">{item.label}</strong><small>{item.detail}</small>
         </button>)}
       </div>}
-      {operation === 'upscale' && !detailSheet && <div className="post-sheet-options post-sheet-sizes" role="radiogroup" aria-label="גודל יעד">
+      {ltxSheet && <div className="post-sheet-options post-sheet-sizes" role="radiogroup" aria-label="עוצמת ליטוש">
+        {LTX_LEVELS.map(item => <button key={item.id} type="button" role="radio" aria-checked={ltxLevel === item.id}
+          className={ltxLevel === item.id ? 'active' : ''} onClick={() => setLtxLevel(item.id)}>
+          <strong dir="ltr">{item.label}</strong><small>{item.detail}</small>
+        </button>)}
+      </div>}
+      {operation === 'upscale' && !detailSheet && !ltxSheet && <div className="post-sheet-options post-sheet-sizes" role="radiogroup" aria-label="גודל יעד">
         {LONG_SIDES.map(side => {
           const size = source ? upscaleSize(source.width, source.height, side) : null
           const crop = source && size ? cropPercent(source.width, source.height, size) : 0
@@ -218,13 +234,15 @@ export function PostProcessSheet({ job, operation: initialOperation, csrf, visua
           </button>
         })}
       </div>}
-      {detailSheet && <label className="post-sheet-prompt">
+      {(detailSheet || ltxSheet) && <label className="post-sheet-prompt">
         <span>פרומפט (ריק = הפרומפט של הקליפ המקורי)</span>
         <textarea value={detailPrompt} onChange={event => setDetailPrompt(event.target.value)} rows={4} disabled={busy} dir="auto"
           placeholder="ריק = הפרומפט שהקליפ נוצר איתו. לסרטון שהועלה בלי פרומפט: תיאור קצר של מה שרואים" />
       </label>}
       {detailSheet && h3DetailWarnings(source).map(text => <p key={text} className="post-sheet-error" role="note">⚠ {text}</p>)}
-      {detailSheet ? <p className="post-sheet-note">H3 מצייר מחדש פרטים (בד, עור, עיניים, שיער) ושומר על התנועה, הפנים, השפתיים והסאונד. עובד על כל וידאו: הכי טוב אחרי הגדלה ל־1920 (RTX VSR). כ־5.5 דקות לשוט של 5 שניות ב־1920. קצב פריימים אחר מומר ל־24fps, ו־H3 צריך 17n+5 פריימים, אז לפעמים כמה פריימים בסוף נחתכים. מודל: Pika (Turbo v4 לקליפי ליפ־סינק של Turbo v4).</p>
+      {detailSheet ? <p className="post-sheet-note">H3 מצייר מחדש פרטים (בד, עור, עיניים, שיער) ושומר על התנועה, הפנים, השפתיים והסאונד. עובד על כל וידאו: הכי טוב אחרי הגדלה ל־1920 (RTX VSR). כ־5.5 דקות לשוט של 5 שניות ב־1920. קצב פריימים אחר מומר ל־24fps, H3 צריך 17n+5 פריימים: הקליפ מוארך זמנית ונחתך בחזרה, כך שכל הפריימים נשמרים. מודל: Pika (Turbo v4 לקליפי ליפ־סינק של Turbo v4).</p>
+      : ltxSheet ? <><p className="post-sheet-note">LTX 2.5 מגדיל פי 2 (ל־1920 בצד הארוך) ומלטש: מצייר מחדש בד, חוטים, תפרים ומרקמים, ושומר על התנועה והסאונד. הוא משנה פנים, אז מתאים לשוטים בלי פנים (בד, מקומות, חפצים). כ־3–4 דקות לכל 5 שניות; קליפ ארוך מ־5 שניות עובר בחלקים חופפים שמחוברים במעבר רך. קצב פריימים אחר מומר ל־24fps.</p>
+        <p className="post-sheet-error" role="note">⚠ משנה פנים: לשוטים עם פנים עדיף RTX VSR ואז פרטים H3</p></>
       : <><p className="post-sheet-note">בלי הגבלות גודל, קצב פריימים או אורך: קליפים ארוכים או גדולים עוברים בחלקים בתוך עבודה אחת ומחוברים בסוף (RTX VSR ו־FSR 3 בלי חלוקה). אפשר להגדיל ולהחליק גם קליפ שכבר הוגדל או הוחלק.</p>
         {postMeasuredNotes(source, operation, method, fpsTarget).map(text => <p key={text} className="post-sheet-error" role="note">⚠ {text}</p>)}</>}
       {error && <p className="post-sheet-error" role="alert">{error}</p>}

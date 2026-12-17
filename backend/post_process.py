@@ -27,7 +27,8 @@ import subprocess
 from fractions import Fraction
 from pathlib import Path
 
-from .config import AUDIO_VAE, FL2VA_MODEL, FUSED_VIDEO_VAE, MODELS, PIKA_FL2VA_LORA, SKIN_MODELS, TEXT_ENCODER, TURBO_LORAS
+from .config import (AUDIO_VAE, FL2VA_MODEL, FUSED_VIDEO_VAE, LTX25_LATENT_UPSCALER, LTX_AUDIO_VAE, LTX_TEXT_ENCODER,
+                     LTX_TRANSFORMER, LTX_VIDEO_VAE, MODELS, PIKA_FL2VA_LORA, SKIN_MODELS, TEXT_ENCODER, TURBO_LORAS)
 from .video_edit import H3_EDIT, edit_node_classes, edit_required_files, edit_title
 
 INTERPOLATION_MODELS = {"rife": "rife_v4.26.safetensors", "film": "film_net_fp16.safetensors"}
@@ -35,7 +36,7 @@ UPSCALE_MODELS = {"gan": "RealESRGAN_x2plus.pth"}
 METHODS = {"interpolate": ("rife", "film", "fsr3"), "upscale": ("lanczos", "gan", "rtx")}
 METHOD_LABELS = {"rife": "RIFE 4.26", "film": "FILM", "lanczos": "Lanczos", "gan": "Real-ESRGAN x2",
                  "rtx": "RTX Video Super Resolution", "fsr3": "FSR 3 frame generation",
-                 "h3detail": "H3 detail", "h3edit": "H3 edit"}
+                 "h3detail": "H3 detail", "h3edit": "H3 edit", "ltxup": "LTX x2 + refine"}
 # Methods the worker runs through Visual Enhancer's VE_CLI.exe instead of a ComfyUI graph.
 VISUAL_ENHANCER_METHODS = ("rtx", "fsr3")
 VISUAL_ENHANCER_TIMEOUT_SECONDS = 15 * 60  # the lab runs took 5-19 s; a hung run must not hold the queue
@@ -469,6 +470,8 @@ def visual_enhancer_finish_command(options: dict, rendered: Path, source: Path, 
 def post_node_classes(options: dict) -> set[str]:
     if options["method"] == H3_EDIT:
         return edit_node_classes(options)
+    if options["method"] == LTX_UPSCALE:
+        return LTX_UPSCALE_NODE_CLASSES
     if options["method"] == H3_DETAIL:
         lora_node = "LoraLoaderModelOnly" if options["chain"] == "pika" else "MiniMaxH3TurboLoRA"
         return H3_DETAIL_NODE_CLASSES | {lora_node}
@@ -723,6 +726,8 @@ def post_required_files(options: dict) -> list[Path]:
     """Every model file the job needs, as full paths."""
     if options["method"] == H3_EDIT:
         return edit_required_files(options)
+    if options["method"] == LTX_UPSCALE:
+        return [MODELS / folder / name for folder, name in LTX_UPSCALE_FILES]
     if options["method"] == H3_DETAIL:
         lora = (SKIN_MODELS / "loras" / PIKA_FL2VA_LORA if options["chain"] == "pika"
                 else MODELS / "loras" / TURBO_LORAS["v4"])
@@ -735,7 +740,7 @@ def post_title(options: dict, source_prompt: str) -> str:
     if options["method"] == H3_EDIT:
         return edit_title(options, source_prompt)
     label = METHOD_LABELS[options["method"]]
-    if options["method"] == H3_DETAIL:
+    if options["method"] in (H3_DETAIL, LTX_UPSCALE):
         head = f"{label} ({options['detail_label']}) · {options['width']}x{options['height']}"
         return f"{head} · {source_prompt.strip()[:160]}"
     if options["operation"] == "interpolate":
@@ -775,3 +780,210 @@ def aspect_label(width: int, height: int) -> str:
     ratio = width / height
     return min(("16:9", 16 / 9), ("9:16", 9 / 16), ("1:1", 1.0), ("4:3", 4 / 3), ("3:4", 3 / 4),
                key=lambda item: abs(item[1] - ratio))[0]
+
+
+# --- LTX x2 + refine (issue #111) -----------------------------------------------------------------------------------
+# A generative upscaler from the lab A/B (2026-12-01, D:/h3-omnilab/tests/upscaler_ab_kage/run_ltx.py and
+# run_ltx_chain.py): the clip at half size (960 on the long side) -> LTX 2.5 video VAE -> LTX 2.5 latent spatial
+# upscaler x2 -> a light refine with the 22B distilled int8 model (euler_ancestral, explicit sigmas) on the clip's own
+# prompt, the clip's sound held fixed (zero noise mask) -> tiled decode -> 1920 on the long side. It redraws texture
+# (fabric, threads, stitches) and was the only upscaler the user rated better on the Kage fabric shots, but it changes
+# faces, so it is for shots without faces. Measured on the RTX 3080 10 GB (lab ComfyUI): 121 frames in one run
+# 182-239 s, 97-frame pieces 138-193 s, peak 9.5-9.75 GB, no spill. Clips longer than one run are chained pieces with a
+# 9-frame overlap; every piece after the first pins its frame 0 to the previous piece's refined frame
+# (LTXVImgToVideoInplace, strength 1) so the design carries over, and the joins are crossfades over the overlap
+# (the Kage 15 s fabric shots, 0.8, four 97-frame pieces). A random seed per piece.
+LTX_UPSCALE = "ltxup"
+LTX_UPSCALE_LEVELS = {
+    "s80": ("0.8, 0.65, 0.4219, 0.0", "0.80, 3 steps"),   # the Kage fabric finals (user 2026-12-13 "Yes lets try 0.8")
+    "s72": ("0.725, 0.4219, 0.0", "0.725, 2 steps"),       # closer to the source, a bit softer
+}
+LTX_UPSCALE_FPS = 24.0
+LTX_UPSCALE_SINGLE_MAX = 121     # one run (5 s), measured
+LTX_UPSCALE_PIECE_MAX = 97       # chained pieces, measured on 15 s clips
+LTX_UPSCALE_OVERLAP = 9          # frames shared by two pieces, crossfaded
+LTX_UPSCALE_HALF_LONG = 960      # the clip goes in at half the output size
+LTX_UPSCALE_LONG = 1920
+LTX_UPSCALE_WARN_FRAMES = 362    # longest measured (15 s)
+LTX_UPSCALE_FILES = (("diffusion_models", LTX_TRANSFORMER), ("text_encoders", LTX_TEXT_ENCODER),
+                     ("vae", LTX_VIDEO_VAE), ("vae", LTX_AUDIO_VAE), ("latent_upscale_models", LTX25_LATENT_UPSCALER))
+LTX_UPSCALE_NEGATIVE = ("blurry, soft focus, smudged, smeared texture, low detail, compression artifacts, plastic skin, "
+                        "distorted hands, flicker")
+LTX_UPSCALE_DETAIL = ("Sharp, crisp, highly detailed: every thread, stitch, fibre, pore and strand of hair is clearly "
+                      "resolved. ")
+LTX_UPSCALE_DEFAULT_PROMPT = ("Keep this video exactly as it is: the same subjects, places, motion, camera and sound, "
+                              "with sharper, natural fine detail.")
+LTX_UPSCALE_NODE_CLASSES = {
+    "LoadVideo", "GetVideoComponents", "ImageFromBatch", "ImageScale", "UNETLoader", "VAELoader", "CLIPLoader",
+    "VAEEncode", "LatentUpscaleModelLoader", "LTXVLatentUpsampler", "LTXVAudioVAEEncode", "SolidMask",
+    "SetLatentNoiseMask", "LTXVConcatAVLatent", "CLIPTextEncode", "LTXVConditioning", "LTXVDualCFGGuider",
+    "KSamplerSelect", "ManualSigmas", "RandomNoise", "SamplerCustomAdvanced", "LTXVSeparateAVLatent",
+    "VAEDecodeTiled", "CreateVideo", "SaveVideo", "LoadImage", "LTXVImgToVideoInplace",
+}
+
+
+def ltx_frames(frames: int) -> int:
+    """LTX takes 8n+1 frames: the fewest such frames that hold `frames`."""
+    return -(-(max(frames, 1) - 1) // 8) * 8 + 1
+
+
+def ltx_upscale_pieces(frames: int) -> list[dict]:
+    """The runs for a clip of `frames` frames: one run up to 121 frames, else equal chained pieces of at most 97
+    frames (8n+1) that overlap by 9 frames, as few as possible. The last piece may reach past the clip; the clip is
+    padded for it and the result cut back."""
+    if frames <= LTX_UPSCALE_SINGLE_MAX:
+        return [{"start": 0, "frames": ltx_frames(frames)}]
+    step = LTX_UPSCALE_PIECE_MAX - LTX_UPSCALE_OVERLAP
+    count = -(-(frames - LTX_UPSCALE_OVERLAP) // step)
+    length = ltx_frames(-(-(frames + (count - 1) * LTX_UPSCALE_OVERLAP) // count))
+    return [{"start": i * (length - LTX_UPSCALE_OVERLAP), "frames": length} for i in range(count)]
+
+
+def ltx_upscale_sizes(width: int, height: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """(the half size the clip goes in at, multiples of 32) and (the output size, 1920 on the long side, the standard
+    16:9 / 9:16 size for near-standard shapes)."""
+    scale = LTX_UPSCALE_HALF_LONG / max(width, height)
+    half = (max(32, round(width * scale / 32) * 32), max(32, round(height * scale / 32) * 32))
+    return half, upscale_size(width, height, LTX_UPSCALE_LONG)
+
+
+def ltx_upscale_prompt(prompt: str | None, original: dict | None) -> str:
+    """The typed prompt, else the original clip's (a leading realism-LoRA trigger word removed), else a neutral one;
+    always led by the lab's sharp-detail line."""
+    text = (prompt or "").strip() or re.sub(r"^\s*r34l1sm\s*", "", ((original or {}).get("prompt") or "")).strip()
+    return LTX_UPSCALE_DETAIL + (text or LTX_UPSCALE_DEFAULT_PROMPT)
+
+
+def plan_ltx_upscale(clip: dict, original: dict | None, level: str | None, prompt: str | None = None) -> dict:
+    """Options for an LTX x2 + refine pass over any video (issue #111). Like H3 detail nothing is refused but an
+    unknown strength; the sheet warns where the lab did not measure."""
+    if level not in LTX_UPSCALE_LEVELS:
+        raise ValueError("Choose a refine strength: " + ", ".join(label for _, label in LTX_UPSCALE_LEVELS.values()))
+    width, height, fps = clip["width"], clip["height"], float(clip["fps"] or LTX_UPSCALE_FPS)
+    convert = abs(fps - LTX_UPSCALE_FPS) > 0.01
+    frames = round(float(clip["duration"]) * LTX_UPSCALE_FPS) if convert else int(clip["frames"])
+    if frames < 2:
+        raise ValueError("The clip is too short")
+    pieces = ltx_upscale_pieces(frames)
+    padded = pieces[-1]["start"] + pieces[-1]["frames"]
+    (half_w, half_h), (out_w, out_h) = ltx_upscale_sizes(width, height)
+    sigmas, label = LTX_UPSCALE_LEVELS[level]
+    warnings = ["LTX redraws texture but changes faces: use it on shots without faces (fabric, places, objects)"]
+    if width < height or abs((width / height) / (16 / 9) - 1) > 0.04:
+        warnings.append(f"measured on 16:9 landscape clips; this one is {width}x{height}")
+    if frames > LTX_UPSCALE_WARN_FRAMES:
+        warnings.append(f"{frames} frames is longer than the 15 s that were measured ({len(pieces)} pieces)")
+    if convert:
+        warnings.append(f"the {fps:g} fps clip is converted to 24 fps (LTX's rate)")
+    return {"operation": "upscale", "method": LTX_UPSCALE, "detail": level, "detail_label": label, "sigmas": sigmas,
+            "prompt": ltx_upscale_prompt(prompt, original), "original_job_id": (original or {}).get("id"),
+            "source_width": width, "source_height": height, "source_frames": int(clip["frames"]),
+            "source_fps": round(fps, 3), "source_duration": round(float(clip["duration"]), 3),
+            "audio": bool(clip["audio"]), "width": out_w, "height": out_h, "half_width": half_w, "half_height": half_h,
+            "fps": LTX_UPSCALE_FPS, "frames": padded, "out_frames": frames, "pad_frames": padded - frames,
+            "trimmed_frames": 0, "pieces": pieces, "overlap": LTX_UPSCALE_OVERLAP, "convert_fps": convert,
+            "long_side": max(out_w, out_h), "crop_percent": crop_percent(width, height, out_w, out_h),
+            "warnings": warnings}
+
+
+def ltx_piece_command(options: dict, piece: dict, source: Path, out: Path) -> list[str]:
+    """One piece of the prepared (24 fps, padded) clip, video and sound, for one LTX run."""
+    start, frames, fps = piece["start"], piece["frames"], float(options["fps"])
+    return ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-filter_complex",
+            f"[0:v]trim=start_frame={start}:end_frame={start + frames},setpts=PTS-STARTPTS[v];"
+            f"[0:a]atrim=start={start / fps:.6f}:end={(start + frames) / fps:.6f},asetpts=PTS-STARTPTS[a]",
+            "-map", "[v]", "-map", "[a]", "-r", f"{fps:g}", "-fps_mode", "cfr", "-frames:v", str(frames),
+            "-c:v", "libx264", "-crf", "8", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "320k",
+            "-movflags", "+faststart", str(out)]
+
+
+def ltx_pin_command(video: Path, index: int, out: Path) -> list[str]:
+    """Frame `index` of a refined piece as a PNG, the next piece's frame-0 pin."""
+    return ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vf", f"select=eq(n\\,{index})", "-frames:v", "1",
+            str(out)]
+
+
+def ltx_upscale_workflow(options: dict, video_name: str, prefix: str, seed: int, frames: int,
+                         pin_name: str | None = None) -> dict:
+    """The lab's LTX x2 + refine graph for one piece (run_ltx.graph + run_ltx_chain.chain_graph)."""
+    half_w, half_h = options["half_width"], options["half_height"]
+    g = {
+        "1": {"class_type": "LoadVideo", "inputs": {"file": video_name}},
+        "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
+        "3": {"class_type": "ImageFromBatch", "inputs": {"image": ["2", 0], "batch_index": 0, "length": frames}},
+        "4": {"class_type": "ImageScale", "inputs": {"image": ["3", 0], "upscale_method": "lanczos", "width": half_w,
+                                                     "height": half_h, "crop": "center"}},
+        "ltx_transformer": {"class_type": "UNETLoader", "inputs": {"unet_name": LTX_TRANSFORMER,
+                                                                   "weight_dtype": "default"}},
+        "ltx_video_vae": {"class_type": "VAELoader", "inputs": {"vae_name": LTX_VIDEO_VAE}},
+        "ltx_audio_vae": {"class_type": "VAELoader", "inputs": {"vae_name": LTX_AUDIO_VAE}},
+        "ltx_clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": LTX_TEXT_ENCODER, "type": "ltxv",
+                                                            "device": "default"}},
+        "5": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["ltx_video_vae", 0]}},
+        "6": {"class_type": "LatentUpscaleModelLoader", "inputs": {"model_name": LTX25_LATENT_UPSCALER}},
+        "7": {"class_type": "LTXVLatentUpsampler", "inputs": {"samples": ["5", 0], "upscale_model": ["6", 0],
+                                                              "vae": ["ltx_video_vae", 0]}},
+        "8": {"class_type": "LTXVAudioVAEEncode", "inputs": {"audio": ["2", 1], "audio_vae": ["ltx_audio_vae", 0]}},
+        "9": {"class_type": "SolidMask", "inputs": {"value": 0, "width": 64, "height": 64}},
+        "10": {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["8", 0], "mask": ["9", 0]}},
+        "11": {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": ["7", 0], "audio_latent": ["10", 0]}},
+        "12": {"class_type": "CLIPTextEncode", "inputs": {"text": options["prompt"], "clip": ["ltx_clip", 0]}},
+        "13": {"class_type": "CLIPTextEncode", "inputs": {"text": LTX_UPSCALE_NEGATIVE, "clip": ["ltx_clip", 0]}},
+        "14": {"class_type": "LTXVConditioning", "inputs": {"frame_rate": LTX_UPSCALE_FPS, "positive": ["12", 0],
+                                                            "negative": ["13", 0]}},
+        "15": {"class_type": "LTXVDualCFGGuider", "inputs": {"video_cfg": 1, "audio_cfg": 1,
+                                                             "model": ["ltx_transformer", 0],
+                                                             "positive": ["14", 0], "negative": ["14", 1]}},
+        "16": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler_ancestral"}},
+        "17": {"class_type": "ManualSigmas", "inputs": {"sigmas": options["sigmas"]}},
+        "30": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
+        "18": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["30", 0], "guider": ["15", 0],
+                                                                 "sampler": ["16", 0], "sigmas": ["17", 0],
+                                                                 "latent_image": ["11", 0]}},
+        "19": {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["18", 0]}},
+        "20": {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["19", 0], "vae": ["ltx_video_vae", 0],
+                                                          "tile_size": 512, "overlap": 64, "temporal_size": 64,
+                                                          "temporal_overlap": 16}},
+        "21": {"class_type": "ImageScale", "inputs": {"image": ["20", 0], "upscale_method": "lanczos",
+                                                      "width": options["width"], "height": options["height"],
+                                                      "crop": "center"}},
+        "43": {"class_type": "CreateVideo", "inputs": {"images": ["21", 0], "fps": LTX_UPSCALE_FPS,
+                                                       "audio": ["2", 1]}},
+        "44": {"class_type": "SaveVideo", "inputs": {"video": ["43", 0], "filename_prefix": prefix, "format": "mp4",
+                                                     "format.codec": "h264", "format.codec.encoding": "re-encode",
+                                                     "format.codec.encoding.crf": 12.0}},
+    }
+    if pin_name:   # frame 0 = the previous piece's refined frame at the same source frame (run_ltx_chain.chain_graph)
+        g["p1"] = {"class_type": "LoadImage", "inputs": {"image": pin_name}}
+        g["p2"] = {"class_type": "ImageScale", "inputs": {"image": ["p1", 0], "upscale_method": "lanczos",
+                                                         "width": half_w * 2, "height": half_h * 2, "crop": "disabled"}}
+        g["p3"] = {"class_type": "LTXVImgToVideoInplace", "inputs": {"vae": ["ltx_video_vae", 0], "image": ["p2", 0],
+                                                                    "latent": ["7", 0], "strength": 1.0,
+                                                                    "bypass": False}}
+        g["11"]["inputs"]["video_latent"] = ["p3", 0]
+    return g
+
+
+def ltx_join_command(options: dict, parts: list[Path], source: Path, output: Path) -> list[str]:
+    """The refined pieces joined with a crossfade over every overlap, cut back to the clip's own frame count, with the
+    prepared clip's sound (none for a silent clip)."""
+    fps, frames = float(options["fps"]), int(options["out_frames"])
+    overlap = int(options.get("overlap") or LTX_UPSCALE_OVERLAP)
+    graph, last = [], "[0:v]"
+    for i, piece in enumerate(options["pieces"][1:], start=1):
+        graph.append(f"{last}[{i}:v]xfade=transition=fade:duration={overlap / fps:.6f}:"
+                     f"offset={piece['start'] / fps:.6f}[x{i}]")
+        last = f"[x{i}]"
+    graph.append(f"{last}trim=end_frame={frames},setpts=N/({fps:g})/TB[v]")
+    command = ["ffmpeg", "-v", "error", "-y"]
+    for part in parts:
+        command += ["-i", str(part)]
+    if options.get("audio"):
+        command += ["-i", str(source)]
+    command += ["-filter_complex", ";".join(graph), "-map", "[v]", "-r", f"{fps:g}", "-fps_mode", "cfr",
+                "-frames:v", str(frames), "-c:v", "libx264", "-crf", "12", "-preset", "medium", "-pix_fmt", "yuv420p"]
+    if options.get("audio"):
+        command += ["-map", f"{len(parts)}:a:0", "-c:a", "aac", "-b:a", "320k", "-t", f"{frames / fps:.6f}"]
+    else:
+        command += ["-an"]
+    return [*command, "-movflags", "+faststart", str(output)]

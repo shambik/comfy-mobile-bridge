@@ -2,6 +2,7 @@ import asyncio
 import logging
 import json
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,8 @@ from .video_edit import H3_EDIT, edit_workflow
 from .post_process import (H3_DETAIL, VISUAL_ENHANCER_TIMEOUT_SECONDS, chunk_cut_command, chunk_join_command,
                            chunk_keep, decimate_command, h3_detail_workflow, needs_rate_step, post_node_classes, post_required_files,
                            post_process_workflow, uses_visual_enhancer, visual_enhancer_command,
-                           visual_enhancer_finish_command, spare_frames_command, h3_detail_trim_command)
+                           visual_enhancer_finish_command, spare_frames_command, h3_detail_trim_command,
+                           LTX_UPSCALE, ltx_join_command, ltx_piece_command, ltx_pin_command, ltx_upscale_workflow)
 from .workflows import (long_take_info, long_take_saved_count, long_take_saved_parts, long_take_start_clip, graph_spec_workflow, official_ltx_template_workflow, workflow_node_values, apply_attention_mode, apply_steady_memory, attention_node_classes, steady_memory_needed, STEADY_MEMORY_NODE,
                         apply_int8_decode, int8_decode_needed,
                         fused_sla_audio_lock_workflow, ltx_lipsync_workflow,
@@ -115,6 +117,8 @@ class QueueWorker:
     def _engine_family(job: dict) -> str:
         if job["engine"] == "ltx":
             return "ltx"
+        if job["engine"] == "post" and (job.get("workflow_variant") or "") == "ltxup":
+            return "ltx"   # LTX x2 + refine (issue #111) loads the LTX 22B model
         if job["engine"] == "fused_sla":
             return "fused_sla"
         # Their models are not the Turbo family's: unload when switching, as between LTX and H3.
@@ -768,6 +772,10 @@ class QueueWorker:
             self._update_parent_progress(job, "starting", 0, estimated_total)
         if job["engine"] == "post":
             post_options = json.loads(job.get("post_options_json") or "null")
+            if post_options and post_options.get("method") == LTX_UPSCALE:
+                # LTX x2 + refine (issue #111): one run, or chained pinned pieces joined with crossfades.
+                await self._run_ltx_upscale_job(job, post_options, estimated_total)
+                return
             if post_options and post_options.get("chunks"):
                 # A clip longer than one tested run: chunk by chunk, then joined (post_process.chunk_plan, issue #44).
                 await self._run_chunked_post_job(job, post_options, estimated_total)
@@ -1762,6 +1770,119 @@ class QueueWorker:
             part.unlink(missing_ok=True)
             raise RuntimeError("Could not make the 60 fps version: " + (out.stderr.strip().splitlines() or ["unknown"])[-1])
         part.replace(video)
+
+    async def _run_ltx_upscale_job(self, job: dict, options: dict, estimated_total: float | None):
+        """LTX x2 + refine (issue #111): every piece of the prepared clip through the LTX graph in order, each piece
+        after the first pinned to the previous piece's refined frame at the same source frame, then the pieces joined
+        with a crossfade over each overlap and cut back to the clip's own frame count. A random seed per piece."""
+        source = INPUT / (job.get("input_name") or "")
+        if not job.get("input_name") or not source.is_file():
+            raise RuntimeError("The source video for this post-process job is missing")
+        missing = [str(path) for path in post_required_files(options) if not path.exists()]
+        if missing:
+            raise RuntimeError("LTX model is not installed: " + ", ".join(missing))
+        await self.comfy.ensure_started()
+        await self._unload_other_engine_family(job)   # the LTX 22B model does not fit next to H3's on 10 GB
+        info = await self.comfy.object_info()
+        absent = sorted(post_node_classes(options) - set(info))
+        if absent:
+            raise RuntimeError("ComfyUI is missing node classes: " + ", ".join(absent))
+        pieces = options["pieces"]
+        prefix = f"h3_bridge_{job['id']}"
+        output = OUTPUT / f"{prefix}_00001_.mp4"
+        seeds = [secrets.randbits(63) for _ in pieces]
+        runtime = await self.comfy.runtime_metadata()
+        runtime.update({"job": {"mode": job["mode"], "engine": job["engine"], "method": options["method"],
+                                "width": job["width"], "height": job["height"], "duration": job["duration"],
+                                "no_audio": bool(job.get("no_audio"))},
+                        "pieces": [{**piece, "seed": seed} for piece, seed in zip(pieces, seeds)]})
+        update_job(job["id"], status="running", phase="sampling", progress=0, step=0, total_steps=len(pieces),
+                   runtime=runtime, eta_seconds=round(estimated_total, 1) if estimated_total else None)
+        started = time.monotonic()
+        parts: list[Path] = []
+        leftovers: list[Path] = []
+        work = TEMP / f"{prefix}_ltx"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        try:
+            for index, (piece, seed) in enumerate(zip(pieces, seeds)):
+                if job["id"] in self.cancelled:
+                    raise RuntimeError("Generation canceled")
+                update_job(job["id"], phase="sampling", step=index + 1, total_steps=len(pieces),
+                           progress=round(index / len(pieces), 3))
+                name = f"{prefix}_piece{index}.mp4"
+                if len(pieces) == 1:
+                    shutil.copyfile(source, INPUT / name)
+                else:
+                    cut = await asyncio.to_thread(subprocess.run, ltx_piece_command(options, piece, source, INPUT / name),
+                                                  capture_output=True, text=True, timeout=900)
+                    if cut.returncode or not (INPUT / name).is_file():
+                        raise RuntimeError(f"Cutting piece {index + 1} failed: " + cut.stderr.strip()[-800:])
+                leftovers.append(INPUT / name)
+                pin_name = None
+                if parts:
+                    pin_name = f"{prefix}_piece{index}_pin.png"
+                    pin = await asyncio.to_thread(
+                        subprocess.run, ltx_pin_command(parts[-1], piece["start"] - pieces[index - 1]["start"],
+                                                        INPUT / pin_name), capture_output=True, text=True, timeout=300)
+                    if pin.returncode or not (INPUT / pin_name).is_file():
+                        raise RuntimeError(f"Reading the pin frame for piece {index + 1} failed: "
+                                           + pin.stderr.strip()[-800:])
+                    leftovers.append(INPUT / pin_name)
+                piece_prefix = f"{prefix}_piece{index}"
+                workflow = ltx_upscale_workflow(options, name, piece_prefix, seed, piece["frames"], pin_name)
+                if "workflow" not in runtime:
+                    runtime["workflow"] = {
+                        "builder": f"ltx_upscale_workflow, {len(pieces)} piece{'s' if len(pieces) > 1 else ''}",
+                        "node_count": len(workflow),
+                        "node_classes": sorted({str(node.get("class_type")) for node in workflow.values()}),
+                        "nodes": workflow_node_values(workflow),
+                        "nodes_note": "Piece 1's graph; later pieces add the frame-0 pin and differ in clip and seed."}
+                prompt_id = await self.comfy.submit(workflow, str(uuid.uuid4()))
+                runtime.setdefault("comfy", {}).setdefault("prompt_ids", []).append(prompt_id)
+                runtime["comfy"]["prompt_id"] = prompt_id
+                update_job(job["id"], prompt_id=prompt_id, runtime=runtime)
+                while True:
+                    if job["id"] in self.cancelled:
+                        raise RuntimeError("Generation canceled")
+                    history, _ = await self._read_comfy_history(prompt_id)
+                    status = (history or {}).get("status", {})
+                    errors = [m for m in status.get("messages", []) if m and m[0] == "execution_error"]
+                    if errors:
+                        raise RuntimeError(f"ComfyUI failed on piece {index + 1}: "
+                                           + json.dumps(errors[-1][1], ensure_ascii=False)[:3000])
+                    if status.get("completed"):
+                        break
+                    await asyncio.sleep(3)
+                video = None
+                for _ in range(12):
+                    video = find_video(piece_prefix)
+                    if video:
+                        break
+                    await asyncio.sleep(5)
+                if not video:
+                    raise RuntimeError(f"Piece {index + 1} finished but no MP4 was found")
+                parts.append(Path(video))
+                leftovers.append(Path(video))
+
+            update_job(job["id"], phase="processing", progress=0.97)
+            joined = await asyncio.to_thread(subprocess.run, ltx_join_command(options, parts, source, output),
+                                             capture_output=True, text=True, timeout=1800)
+            if joined.returncode:
+                output.unlink(missing_ok=True)
+                raise RuntimeError("Joining the pieces failed: " + joined.stderr.strip()[-1500:])
+            update_job(job["id"], status="verifying", phase="verifying", progress=1, eta_seconds=0)
+            probe = await asyncio.to_thread(media_probe, output, require_audio=not bool(job.get("no_audio")))
+            metrics = {"generation_seconds": round(time.monotonic() - started, 1), "ffprobe": probe,
+                       "pieces": {"count": len(pieces), "frames": [p["frames"] for p in pieces], "seeds": seeds,
+                                  "expected_frames": options["out_frames"]}}
+            update_job(job["id"], status="completed", phase="completed", progress=1, eta_seconds=0,
+                       output_path=str(output), metrics=metrics, finished_at=now_iso(), error=None)
+            await asyncio.to_thread(finalize_completed_asset, "job", job["id"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+            for path in leftovers:
+                path.unlink(missing_ok=True)
 
     async def _run_chunked_post_job(self, job: dict, options: dict, estimated_total: float | None):
         """Upscale or smooth a long clip chunk by chunk in one job (issue #44): each chunk is cut from the source, processed

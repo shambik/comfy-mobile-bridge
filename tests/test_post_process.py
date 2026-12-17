@@ -1019,6 +1019,9 @@ class H3DetailMigrationTests(unittest.TestCase):
             db.execute("""INSERT INTO jobs (id,prompt,mode,duration,engine,workflow_variant,turbo_profile,encoder,steps,
                           width,height,seed,status,position,created_at,updated_at) VALUES('d','Detail','upscale',5,'post',
                           'h3detail','v1','native',1,1920,1080,'1','queued',2,?,?)""", (now, now))
+            db.execute("""INSERT INTO jobs (id,prompt,mode,duration,engine,workflow_variant,turbo_profile,encoder,steps,
+                          width,height,seed,status,position,created_at,updated_at) VALUES('l','LTX','upscale',5,'post',
+                          'ltxup','v1','native',1,1920,1080,'1','queued',3,?,?)""", (now, now))   # issue #111
 
 
 # ---------------------------------------------------------------- H3 video edit (issue #54)
@@ -1269,3 +1272,115 @@ class MotionTransferApiTests(ApiBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- LTX x2 + refine (issue #111)
+from backend.post_process import (LTX_UPSCALE, LTX_UPSCALE_LEVELS, ltx_frames, ltx_join_command,  # noqa: E402
+                                  ltx_piece_command, ltx_upscale_pieces, ltx_upscale_sizes, ltx_upscale_workflow,
+                                  plan_ltx_upscale)
+
+KAGE_RAW = {"width": 1632, "height": 928, "fps": 24.0, "frames": 124, "duration": 5.167, "audio": True}
+
+
+class LtxUpscalePlanTests(unittest.TestCase):
+    def test_pieces_are_the_measured_runs(self):
+        self.assertEqual((ltx_frames(121), ltx_frames(120), ltx_frames(48)), (121, 121, 49))
+        self.assertEqual(ltx_upscale_pieces(121), [{"start": 0, "frames": 121}])          # one run up to 5 s
+        self.assertEqual([p["start"] for p in ltx_upscale_pieces(361)], [0, 88, 176, 264])  # the Kage 15 s layout
+        self.assertEqual({p["frames"] for p in ltx_upscale_pieces(361)}, {97})
+        for frames in (122, 124, 248, 362, 600):
+            pieces = ltx_upscale_pieces(frames)
+            self.assertGreater(len(pieces), 1)
+            self.assertTrue(all(p["frames"] <= 97 and (p["frames"] - 1) % 8 == 0 for p in pieces))
+            self.assertTrue(all(b["start"] == a["start"] + a["frames"] - 9 for a, b in zip(pieces, pieces[1:])))
+            self.assertGreaterEqual(pieces[-1]["start"] + pieces[-1]["frames"], frames)
+
+    def test_sizes(self):
+        self.assertEqual(ltx_upscale_sizes(1632, 928), ((960, 544), (1920, 1080)))
+        self.assertEqual(ltx_upscale_sizes(928, 1632), ((544, 960), (1080, 1920)))
+
+    def test_plan(self):
+        original = {"id": "orig", "prompt": "r34l1sm A woven forest of teal cords."}
+        options = plan_ltx_upscale(KAGE_RAW, original, "s80")
+        self.assertEqual((options["method"], options["width"], options["height"], options["frames"],
+                          options["out_frames"], options["sigmas"], options["original_job_id"]),
+                         (LTX_UPSCALE, 1920, 1080, 137, 124, "0.8, 0.65, 0.4219, 0.0", "orig"))
+        self.assertTrue(options["prompt"].startswith("Sharp, crisp, highly detailed"))
+        self.assertTrue(options["prompt"].endswith("A woven forest of teal cords."))
+        self.assertNotIn("r34l1sm", options["prompt"])
+        self.assertTrue(any("faces" in text for text in options["warnings"]))
+        typed = plan_ltx_upscale(KAGE_RAW, original, "s72", prompt=" A rope bridge. ")
+        self.assertTrue(typed["prompt"].endswith("A rope bridge."))
+        self.assertEqual(typed["sigmas"], LTX_UPSCALE_LEVELS["s72"][0])
+        self.assertIn("keep this video exactly", plan_ltx_upscale(KAGE_RAW, None, "s80")["prompt"].lower())
+        portrait = plan_ltx_upscale({**KAGE_RAW, "width": 928, "height": 1632}, None, "s80")
+        self.assertTrue(any("16:9" in text for text in portrait["warnings"]))
+        with self.assertRaises(ValueError):
+            plan_ltx_upscale(KAGE_RAW, None, "s99")
+
+    def test_graph_is_the_lab_graph_and_pins_later_pieces(self):
+        options = plan_ltx_upscale(KAGE_RAW, None, "s80")
+        first = ltx_upscale_workflow(options, "p0.mp4", "h3_bridge_x_piece0", 7, 73)
+        by_class = {node["class_type"]: node["inputs"] for node in first.values()}
+        self.assertEqual((by_class["ImageFromBatch"]["length"], by_class["ManualSigmas"]["sigmas"],
+                          by_class["RandomNoise"]["noise_seed"], by_class["KSamplerSelect"]["sampler_name"]),
+                         (73, "0.8, 0.65, 0.4219, 0.0", 7, "euler_ancestral"))
+        self.assertEqual(first["4"]["inputs"]["width"], 960)
+        self.assertEqual((first["21"]["inputs"]["width"], first["21"]["inputs"]["height"]), (1920, 1080))
+        self.assertNotIn("p3", first)
+        self.assertEqual(first["11"]["inputs"]["video_latent"], ["7", 0])
+        pinned = ltx_upscale_workflow(options, "p1.mp4", "h3_bridge_x_piece1", 8, 73, "pin.png")
+        self.assertEqual(pinned["11"]["inputs"]["video_latent"], ["p3", 0])
+        self.assertEqual((pinned["p2"]["inputs"]["width"], pinned["p2"]["inputs"]["height"]), (1920, 1088))
+        self.assertEqual(pinned["p3"]["inputs"]["strength"], 1.0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs FFmpeg")
+    def test_pieces_join_back_to_the_clip_length(self):
+        """FFmpeg proof: 248 frames -> 3 pieces of 89 (9-frame overlaps) -> crossfaded back to 248 frames, with sound."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "src.mp4"
+            make_clip(source, 192, 108, 24, 248 / 24)
+            options = plan_ltx_upscale({**KAGE_RAW, "width": 192, "height": 108, "frames": 248,
+                                        "duration": 248 / 24}, None, "s80")
+            options.update({"width": 192, "height": 108})
+            prepared = root / "prepared.mp4"
+            from backend.post_process import h3_detail_input_command
+            subprocess.run(h3_detail_input_command(options, source, prepared), check=True)
+            parts = []
+            for index, piece in enumerate(options["pieces"]):
+                part = root / f"p{index}.mp4"
+                subprocess.run(ltx_piece_command(options, piece, prepared, part), check=True)
+                parts.append(part)
+            out = root / "joined.mp4"
+            subprocess.run(ltx_join_command(options, parts, prepared, out), check=True)
+            count = lambda path: int(subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+                 "stream=nb_read_frames", "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout)
+            self.assertEqual(([count(p) for p in parts], count(prepared), count(out)), ([89, 89, 89], 249, 248))
+            audio = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                                    "stream=codec_name", "-of", "csv=p=0", str(out)], capture_output=True, text=True)
+            self.assertEqual(audio.stdout.strip(), "aac")
+
+
+class LtxUpscaleApiTests(ApiBase):
+    add_original = H3DetailApiTests.add_original
+    fake_ffmpeg = H3DetailApiTests.fake_ffmpeg
+
+    def test_queues_ltx_from_a_finished_clip(self):
+        self.add_original("orig")
+        with patch("backend.main.probe_video", return_value=dict(KAGE_RAW)), \
+                patch("backend.main.subprocess.run", side_effect=self.fake_ffmpeg):
+            response = self.post("orig", {"operation": "upscale", "method": "ltxup", "detail": "s80"})
+            refused = self.post("orig", {"operation": "upscale", "method": "ltxup"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(refused.status_code, 400)
+        with connect() as db:
+            row = dict(db.execute("SELECT * FROM jobs WHERE id=?", (response.json()["created"][0],)).fetchone())
+        options = json.loads(row["post_options_json"])
+        self.assertEqual((row["engine"], row["workflow_variant"], row["width"], row["height"]),
+                         ("post", "ltxup", 1920, 1080))
+        self.assertEqual((options["out_frames"], len(options["pieces"]), options["source_job_id"]), (124, 2, "orig"))
+        self.assertTrue(options["prompt"].endswith("A laundromat, two friends fold clothes."))
+        self.assertTrue((self.input / row["input_name"]).is_file())
+        self.assertIn("LTX x2 + refine (0.80, 3 steps)", row["prompt"])
