@@ -59,7 +59,7 @@ from .library import (assign_asset, create_folder, create_project, delete_folder
 from .media import extract_last_frame
 from .reference_prep import (LAYOUT_AREA_15S, add_layout_sentence, add_sentence, faces_only_sentence, master_sentence,
                              prepare_reference)
-from .post_process import (H3_DETAIL, UPLOAD_MAX_BYTES, UPLOAD_TYPES, VISUAL_ENHANCER_METHODS, aspect_label,
+from .post_process import (H3_DETAIL, LTX_UPSCALE, plan_ltx_upscale, UPLOAD_MAX_BYTES, UPLOAD_TYPES, VISUAL_ENHANCER_METHODS, aspect_label,
                            h3_detail_input_command, plan_h3_detail, plan_post_process, post_title, prepare_upload,
                            note_cut_check, probe_video, smoothing_cuts)
 from .security import COOKIE, new_token, require_csrf
@@ -3394,7 +3394,7 @@ class PostProcessBody(BaseModel):
     method: str
     long_side: int | None = None
     fps_target: int | None = None   # RIFE 60 or 120 fps (issue #52)
-    detail: str | None = None   # H3 detail strength (issue #50): s30, s45, s60, s60x3 or s75x3
+    detail: str | None = None   # H3 detail strength (issue #50): s30, s45, s60, s60x3 or s75x3; LTX refine (issue #111): s80 or s72
     prompt: str | None = None   # H3 detail prompt (issue #69); empty = the original clip's prompt
 
 
@@ -3411,8 +3411,8 @@ async def post_process_job(request: Request, job_id: str, body: PostProcessBody)
     source_path = resolve_asset_path("job", job_id)
     if not source_path or not Path(source_path).is_file():
         raise HTTPException(409, "The source video file is missing")
-    if body.method == H3_DETAIL:
-        return await _queue_h3_detail_job(source, Path(source_path), body.detail, body.prompt)
+    if body.method in (H3_DETAIL, LTX_UPSCALE):
+        return await _queue_h3_detail_job(source, Path(source_path), body.detail, body.prompt, body.method)
     try:
         probe = await asyncio.to_thread(probe_video, Path(source_path))
         cuts = await asyncio.to_thread(smoothing_cuts, Path(source_path), body.operation, body.method)  # issue #43
@@ -3443,12 +3443,15 @@ def h3_detail_original(job: dict) -> dict | None:
     return job
 
 
-async def _queue_h3_detail_job(source: dict, source_path: Path, level: str | None, prompt: str | None) -> dict:
-    """H3 detail (issue #50) on any finished video (issue #69, user decision: no conditions, warnings only)."""
+async def _queue_h3_detail_job(source: dict, source_path: Path, level: str | None, prompt: str | None,
+                               method: str = H3_DETAIL) -> dict:
+    """H3 detail (issue #50) on any finished video (issue #69, user decision: no conditions, warnings only). LTX x2 +
+    refine (issue #111) is queued the same way: the original clip's prompt, the clip fitted to 24 fps and padded."""
     original = h3_detail_original(source)
     try:
         probe = await asyncio.to_thread(probe_video, source_path)
-        options = plan_h3_detail(probe, original, level, prompt)
+        plan = plan_ltx_upscale if method == LTX_UPSCALE else plan_h3_detail
+        options = plan(probe, original, level, prompt)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     options["source_job_id"] = source["id"]
@@ -3458,7 +3461,8 @@ async def _queue_h3_detail_job(source: dict, source_path: Path, level: str | Non
                                   capture_output=True, text=True, timeout=600)
     if out.returncode or not (INPUT / input_name).is_file():
         (INPUT / input_name).unlink(missing_ok=True)
-        raise HTTPException(500, "The clip could not be prepared for H3 detail")
+        raise HTTPException(500, "The clip could not be prepared for "
+                                 + ("LTX" if method == LTX_UPSCALE else "H3 detail"))
     response = _queue_post_job(new_id, input_name, options, (original or source)["prompt"],
                                source.get("aspect_ratio") or aspect_label(options["width"], options["height"]), source["id"])
     return {**response, "warnings": options["warnings"]}
@@ -3884,13 +3888,15 @@ async def post_process_upload(request: Request, video: UploadFile = File(...), o
                 handle.write(chunk)
         prepared = INPUT / f".post_{new_id}_prepared.mp4"
         try:
-            if method == H3_DETAIL:   # issue #69: uploads too, fitted like any clip (24 fps, 17n+5 frames)
+            if method in (H3_DETAIL, LTX_UPSCALE):   # issue #69: uploads too, fitted like any clip (24 fps, padded)
                 probe = await asyncio.to_thread(prepare_upload, raw, prepared)
-                options = plan_h3_detail(probe, None, detail, prompt)
+                plan = plan_ltx_upscale if method == LTX_UPSCALE else plan_h3_detail
+                options = plan(probe, None, detail, prompt)
                 out = await asyncio.to_thread(subprocess.run, h3_detail_input_command(options, prepared, INPUT / input_name),
                                               capture_output=True, text=True, timeout=600)
                 if out.returncode or not (INPUT / input_name).is_file():
-                    raise ValueError("The video could not be prepared for H3 detail")
+                    raise ValueError("The video could not be prepared for "
+                                     + ("LTX" if method == LTX_UPSCALE else "H3 detail"))
             else:
                 probe = await asyncio.to_thread(prepare_upload, raw, INPUT / input_name)
                 cuts = await asyncio.to_thread(smoothing_cuts, INPUT / input_name, operation, method)   # issue #43

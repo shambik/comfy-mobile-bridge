@@ -161,6 +161,7 @@ Anything marked **untested** is a reasonable default, not a measured result.
 | Several clips that must continue one another (only when you ask for continuity) | **Connected sequence** (2–20 text prompts, H3 engines only) | From the second clip on, each starts from the previous clip's last frame. Independent clips do not need this |
 | A bigger or smoother copy of a finished shot | The **הגדלה** / **החלקת תנועה** buttons on its card | RIFE for 48/60 fps, Lanczos, Real-ESRGAN ×2 or RTX VSR for 2560 px; sources up to 1080p, any length (long clips run in chunks inside one job), uploads too (see below) |
 | More real detail in any finished shot | **RTX VSR** to 1920, then **פרטים H3** on that card (the button is on every finished video since issue #69) | Strength 0.45 (recommended) or 0.30-0.75; about 5.5 min per 5 s at 1920; best results on Pika and Turbo v4 lip-sync shots (see "H3 detail" below) |
+| Real texture (fabric, threads, stitches) on a shot without faces | **הגדלה** → **LTX ×2 + ליטוש** on its card, or on an upload | 0.80 (recommended, the Kage fabric finals) or 0.725; 1920 on the long side; about 4.5 min per 5 s; changes faces (see "LTX x2 + refine" below) |
 | Change clothes, style or a head in a finished or uploaded video | **עריכה** on its card, or **עריכת וידאו** in the results header | 480×864 (default, ~2 min per 5 s) or 704×1280 (~5.5 min, sharper); 10 s at 480 only; outfit from photos at 480 only (see "H3 video edit" below) |
 | A character doing the moves of a video in a new place | **עריכה** → **העברת תנועה** | A library character or a sheet photo, three short boxes (character, what they do, new place); 480 (~3.5 min) or 704 (~6.5 min), 5 s (see "Motion transfer" below) |
 | A person in a finished clip saying something else, in their own voice | **עריכה** → **לשנות מה הוא אומר** | Tap the face, the new line, when it starts, a few words about the person; 0.9 (lips move most) or 0.7; 5 s, about 6 min (see "Change what they say" below) |
@@ -665,6 +666,29 @@ For comparison on the same 1632×928 shots: Real-ESRGAN takes about 232 s and RI
   CRF 12 like the ComfyUI jobs.
 - Not offered: DLSS frame generation (refused on RTX 30 cards), PeakMagnetar (about 2.5 hours per shot),
   DLSS Super Resolution (its modes fix the output at 2× or more, so it needs another resize).
+
+## LTX x2 + refine (issue #111, 2026-12-17)
+
+A generative upscaler for shots **without faces**. It is a choice in the **הגדלה** sheet (finished cards and uploads):
+the clip goes in at half size (960 on the long side), the LTX 2.5 latent spatial upscaler doubles it, and the 22B
+distilled int8 model refines it lightly (euler_ancestral, explicit sigmas) with the clip's own prompt led by a
+sharp-detail line, the clip's sound held fixed. The result is 1920 on the long side, 24 fps, with exactly the clip's
+frames and sound.
+
+- **Where it came from:** the lab upscaler A/B on the Kage no Yaiba clips (2026-12-01): it was the only upscaler the
+  user rated better than the source on fabric, but it changes faces. The Kage final used it at 0.80 on the pure fabric
+  shots only (the characters went through RTX VSR + H3 detail instead).
+- **Strengths:** 0.80, 3 steps (recommended, the Kage finals) or 0.725, 2 steps (closer to the source, a bit softer).
+- **Length:** up to 121 frames (5 s) in one run. Longer clips run as chained pieces of at most 97 frames that overlap
+  by 9 frames; every piece after the first pins its frame 0 to the previous piece's refined frame
+  (`LTXVImgToVideoInplace`, strength 1) so the design carries over, and the pieces are joined with a crossfade over
+  each overlap. A random seed per piece (recorded in the run details).
+- **Measured** (RTX 3080 10 GB): lab runs 121 frames 182-239 s, 97-frame pieces 138-193 s, peak 9.5-9.75 GB, no spill.
+  App test 2026-12-17 (test copy, Kage "world tear" fabric shot, 1632x928, 0.80): 72 frames in one run 96 s; 124
+  frames as two 73-frame pieces 281 s; both 1920x1080 with the clip's frame count and sound, full decode, no jump at
+  the join (Vault: b1d26ed2, 5d71c473).
+- **Warnings, never refusals:** faces change; measured on 16:9 landscape clips; past 15 s; non-24 fps clips are
+  converted to 24 fps.
 
 ## H3 detail (2026-11-10, issue #50; on any video since issue #69)
 
