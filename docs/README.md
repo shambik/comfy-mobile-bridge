@@ -7,6 +7,7 @@ Keep these in sync with the code when you change what they describe.
 | File | What it covers |
 | --- | --- |
 | [`WORKFLOW_GUIDE.md`](WORKFLOW_GUIDE.md) | Which workflow to use for what, measured settings and times, prompt tips, what is untested |
+| [`H3_VOICE_TUTORIAL.md`](H3_VOICE_TUTORIAL.md) | Approved MiniMax H3 voice, ambience, upscale, and redub examples for the three tutorial lessons |
 | [`HARDWARE_AND_VRAM.md`](HARDWARE_AND_VRAM.md) | The RTX 3080 10 GB tuning, where each memory setting lives, and how to adapt the app to other GPUs |
 | [`MODELS_AND_NODES.md`](MODELS_AND_NODES.md) | Every model, node pack, file and Python lock bootstrap installs: engine groups, sources, revisions, sizes, gated repositories |
 | [`CHARACTER_SWAP_GUIDE.md`](CHARACTER_SWAP_GUIDE.md) | Character swap: how it works, installation, the API step by step, painted frames with any image generator, checks and known problems (for people and agents) |

@@ -3,6 +3,97 @@
 Times below were measured on ComfyUI 0.33. Since 2026-11-04 the app runs ComfyUI 0.44, which was faster or equal on
 every flow (`LAB_2026-11_COMFYUI_044.md` has the per-flow numbers).
 
+## H3 dialogue and scene-sound passes (2026-12-04)
+
+The approved setups and the three tutorial lessons are documented in
+[MiniMax H3 voice tutorial](H3_VOICE_TUTORIAL.md).
+
+For the three-angle Juno picture pass at 1.5 MP, run it from a fresh, idle
+ComfyUI process when the lab has been doing heavy work. Lab job `9d5b2101`
+repeated the exact picture graph and seed from interrupted job `59b85dc1`
+after a Windows reboot, on a freshly started ComfyUI 0.45.6. It kept
+1632×928, 158 frames at 24 fps, Singularity Ref2VA int8, Realism People and
+Turbo v4 at 1.0, eight T8 Dual-Clock steps, and the locked Juno voice. It
+finished in 676.7 s, passed full FFmpeg decode, and stayed within the job's
+guard for sustained spill and low system memory headroom.
+
+Steady sampling steps took 74–79 s on the fresh run versus 759–861 s on the
+interrupted run. Peak Windows commit dropped from 71,056 to 57,947 MiB, while
+peak dedicated GPU use reported by `nvidia-smi` was 9,838 and 9,925 MiB,
+respectively. During healthy sampling, Windows still reported about 25.6 GiB
+of shared GPU memory for the ComfyUI process. Check sampling speed and GPU
+utilization, power, and memory-controller activity together with Windows
+commit. These signals help distinguish H3's normal host memory use from a
+stall. This run validates the clean-start procedure for this graph. It leaves
+the cause of the Windows crash undetermined.
+
+For one job that renders both picture and ambience, Juno job `9768d85d`
+uses the separate H3 ambience branch from `0eeb4df0` in the same graph as
+the revised 1.5 MP picture and locked dialogue. The 864×480 ambience branch
+generates 158 frames' worth of audio. The final graph applies −7 dB to that
+bed and mixes it with the original Juno WAV placed at 1.3 s. It saves one
+1632×928, 158-frame MP4. The revised picture holds the closer angle through
+the ending. The job took 733.0 s, showed no sustained spill, and passed full
+FFmpeg decode. The generated ambience in the mix measured about −34 to
+−40 dBFS RMS across the dialogue windows, with the quietest window near the
+end of the line.
+
+Two local lab jobs generated 1632×928 video with 124 frames at 24 fps. The
+first H3 pass generated the picture and the blue alien's line while using a
+timed audio lock for the supplied stone alien line. The second pass encoded
+those frames, froze the video latent, and generated fresh audio with eight
+dual-clock steps. MelBandRoFormer removed foreground speech before the graph
+mixed the effects with the first-pass dialogue.
+
+| Lab job | Runtime | Peak VRAM | Opening effects, 0–2.1 s |
+| --- | --- | --- | --- |
+| `bbc3aae8` | 947.1 s | 9576 MiB | −28.7 dBFS RMS stereo. The user heard market sound only near the end. |
+| `99e5d058` | 945.1 s | 9550 MiB | −50.9 dBFS RMS stereo after prompting for market activity from the opening frame. |
+
+Both jobs passed a full FFmpeg decode. The rerun used the same settings and
+seeds outside the sound prompt. Its fresh render produced different decoded
+frames. Speech recognition detected unintended dialogue in the opening of
+both raw second passes and the intended two lines in the rerun's final mix.
+Neither job established audible market ambience under the opening dialogue.
+Keep the raw sound pass and separated effects available for audio review.
+
+Job `1f7bcd70` kept the 1.5 MP picture and two-pass Juno sampler settings,
+requested market sound alongside the opening H3-generated line in pass one,
+and added a visible bowl contact to that shot. The final mix used the first-pass
+audio for the blue alien, the original timed recording for the stone alien, and
+the second-pass H3 effects. The run took 954.3 s with 9530 MiB peak VRAM and
+passed a full FFmpeg decode. The separated effects measured −29.5 dBFS RMS
+across the opening 2.1 s, with lower levels during the first half of the blue
+line. The rendered stone line aligned with the source at its 2.2 s cue.
+Continuous market ambience still needs listening review.
+
+The next comparison held the prompts, scene seed, sound seed, output size,
+and Juno effects pass constant. Job `cdaa7d3e` generated the blue line and locked
+the recorded stone line. Job `d18e955c` locked both lines, using the blue line
+from `4436cce3` as a prerecorded input and the same stone recording. The fresh
+picture renders differed. Both finished at 1632×928, 124 frames at 24 fps, and
+passed full FFmpeg decode. In the two-recording mix, both source waveforms
+aligned with their scheduled positions.
+
+| Voice setup | Runtime | Peak VRAM | Opening effects, 0–2.1 s | Effects during stone line, 2.1–4.9 s |
+| --- | --- | --- | --- | --- |
+| `cdaa7d3e` · H3 blue, recorded stone | 951.9 s | 9555 MiB | −31.6 dBFS | −66.7 dBFS |
+| `d18e955c` · both recordings | 917.1 s | 9557 MiB | −31.6 dBFS | −33.6 dBFS |
+
+These levels are stereo RMS from the separated H3 effects. The two-recording
+run retained more signal during the stone line and its effect track fell quiet
+at the tail. Confirming continuous crowd ambience requires listening review.
+
+Jobs `1238e965` (both voices locked, 479.5 s) and `0eeb4df0` (H3 blue voice,
+locked stone voice, 453.8 s) used a dedicated H3-generated market crowd track.
+Both ran a fresh 1632×928 scene
+sampler with the same crowd sample generated in the lab audition. ComfyUI
+served the crowd sampler and decoder from its cache in each full workflow.
+The in-graph crowd mix used −7 dB gain and no dialogue separator. Both outputs
+passed full FFmpeg decode, and the stone source aligned at 2.2 s in both.
+The recovered crowd contribution in each finished mix measured about −32.6
+dBFS RMS under the blue line, −32.5 under the stone line, and −33.3 at the tail.
+
 ## LTX 2.5 nine-second production comparison (2026-10-25)
 
 Two native-audio opening-frame jobs on the RTX 3080 10 GB used the same
@@ -594,6 +685,12 @@ Peak VRAM was 9.5-9.7 GB in every run, peak RAM 47-58 GB for 5 s and 61 GB of 64
 Strengths (explicit noise levels; a scheduler "denoise" at shift 6 starts much higher and redrew mouths in the lab):
 **0.30** (light), **0.45** (recommended), **0.60**, and with 3 steps **0.60** or **0.75** (the sharpest).
 
+Lesson 1 night market A/B (2026-12-04): `ac6085c3` at 0.45 took 369.9 s and `4f53f881` at 0.60 took
+498.2 s. Both used the same 1080p RTX VSR input, seed, prompt, and two steps. The stronger pass slightly
+redrew the stone texture and the glasses reflections. At the sampled frames the detail gain over 0.45
+was modest, and the foreground finger stayed blurred at both strengths. The 0.60 clip passed a full
+FFmpeg decode at 1920×1080, 24 fps, and 124 frames, with audio present.
+
 **No limits (user decision 2026-11-24, issue #69).** The button is on every finished video card, uploads included;
 nothing is refused except an unknown strength or a clip under 5 frames. The sheet warns instead:
 
@@ -610,6 +707,20 @@ nothing is refused except an unknown strength or a clip under 5 frames. The shee
   clips: H3 detail at 1920 then RTX VSR to 2560 took about 6 min and added almost no flicker (+0.014 on the face, against
   +0.12 for native 2560 with 512 px tiles, which also left a blue streak on the rooftop arm). Native 2560 is not offered:
   the pack's seam-free tiling removed the flicker (+0.006) in 12 min but used 62 of the PC's 64 GB of RAM.
+- **Lab 1440p retry (2026-12-04):** `7c9c676c` finished 2560×1440 H3 Detail 0.45 at 24 fps, 124 frames, using 34-frame
+  sampling chunks, 17-frame overlap, and no spatial tiles. It took 812.7 s, peaked at 9,532 MiB VRAM and 55,277 MiB
+  system RAM, and the worker reported no spill. The same input at 68 frames (`eba46119`) spilled before its first
+  sampling step finished and was canceled on request. The 34-frame output passed a full decode and retained the cut
+  at frame 52. This is a measured lab result for this clip, with visual and audio preference pending.
+- **158-frame Juno master (2026-12-05):** RTX VSR dropped tail frames from the unpadded 1632×928 input. Padding
+  eight frames before RTX VSR and trimming afterward restored the exact 158-frame, 2560×1440 timeline. The first
+  H3 Detail attempt `665e91fb` spilled in model initialization. The retry `18fb2165` used the same input, seed,
+  0.45 strength, and 34-frame chunks with 17-frame overlap. It changed the video encoder to `VAEEncodeTiled`
+  with 512 px tiles, 64 px overlap, and 64-frame windows with eight frames of overlap. It finished in 966.6 s
+  with 9,528 MiB peak VRAM and no detected spill. The tutorial master passed full decode and kept the source
+  dialogue stream bit for bit. The same tiled settings also completed the split-workflow clip (`f98b920e`,
+  966.3 s) and the one-workflow clip (`0bc05ee5`, 962.1 s), each with 9,528 MiB peak VRAM. Both masters
+  retained 158 frames and their source audio streams and passed full decode.
 - Not offered (rejected in the same lab): the "draft, then latent upscale" two-pass route (10 s clips came out "not
   good") and RelayVSR ("low quality" on The Last Fold).
 
@@ -880,6 +991,9 @@ Batches are 3 parts; when a batch goes over ~55 GB of RAM (measured peaks 47-51 
 take runs 2 parts per batch, and the card's run details record it (`long_take.batch_parts`, `batch_ram_gb`). That
 switch is unit-tested only: no measured batch has reached 55 GB yet.
 
+All the clips the user approved, their settings and prompts, and what was rejected:
+[`APPROVED_LOOKS.md`](APPROVED_LOOKS.md).
+
 **Realism reference** (keeper `a6331f7f`, 2026-11-20; user 2026-11-24: "This one is very good"). Start realistic
 people from this flow and change one thing at a time:
 
@@ -1044,3 +1158,15 @@ joins before using this take.
 - Any GPU other than the RTX 3080 10 GB.
 
 When you test one of these, add the result here with the test conditions.
+
+## H3-generated ambience with a locked line (lab, 2026-12-04)
+
+Lesson 1 test `6a0aeab4` uses two H3 samplers in a single ComfyUI graph. The
+dialogue branch retains the hard audio lock from 2.1 s. The second branch
+generates a night-market soundscape from a text prompt at 864×480 and
+decodes only its audio. Audio Adjust Volume sets it to −3 dB before Audio
+Merge. No ambience file is supplied. The separate stem and 1632×928, 124-frame
+MP4 were saved in the lab. FFmpeg decoded the whole clip, and the generated
+stem was measurable on both sides of the cut. The first run with the same
+branches took 134.9 s with the dialogue branch cached. The level adjustment
+took 7.7 s with both branches cached. User listening review is pending.
