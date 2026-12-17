@@ -656,6 +656,9 @@ For comparison on the same 1632×928 shots: Real-ESRGAN takes about 232 s and RI
 - Limits: RTX VSR takes sources up to 1920×1080, FSR 3 up to 2560×1456 (so it can smooth an upscaled clip,
   issue #41); both up to 30 fps and 150 frames, the tested range. RTX VSR does not run on a smoothed clip (not
   tested): upscale first with RTX VSR, then smooth the 2560 clip with RIFE or FSR 3.
+- RTX VSR can return 1-4 frames short at the end (Kage 2026-12-16: 117 and 120 of 121). Since issue #108 it
+  runs on the clip plus 8 spare frames (its last frames played backwards) and the result is cut back to exactly
+  the source's frame count, holding the last frame if VE is still short. Tested 2026-12-17: 121 in, 121 out, 19 s.
 - VE stretches to the size it is given, so the app renders RTX VSR at the source's own shape (for example
   2560×1456) and then cuts the center to the standard size like the other upscalers. VE re-encodes the
   sound at a lower bitrate, so the app copies the source's original track back. The final file is H.264
@@ -697,7 +700,9 @@ nothing is refused except an unknown strength or a clip under 5 frames. The shee
 - **Size:** measured at 1920×1080 / 1080×1920. Above 1920 on the long side the frames do not fit in 10 GB and spill
   into system RAM, so it runs very slowly; upscale to 1920 with RTX VSR first for the tested result.
 - **Length:** measured up to 362 frames (15 s, 61 GB of 64 GB RAM); longer clips are accepted with a RAM warning.
-  H3 needs 17n+5 frames, so up to 16 frames at the end are trimmed; the card says how many.
+  H3 needs 17n+5 frames, so the clip is padded up to the next such length with its last frames played
+  backwards, and the result is cut back to the clip's own frame count (issue #108: a 121-frame clip used to lose
+  14 frames). A clip without sound gets a silent track for the graph and comes back silent.
 - **Frame rate:** clips that are not 24 fps (for example smoothed 48 fps cards) are converted to 24 fps first.
 - **Model:** the Pika flow (FL2VA int8 + Pika Flex LoRA) for every clip, Turbo v4 for Turbo v4 lip-sync clips. It was
   measured on Pika-flow opening-frame and Turbo v4 lip-sync clips; other engines and uploads get a note on the card.
