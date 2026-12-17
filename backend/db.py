@@ -385,6 +385,8 @@ def row_dict(row):
         for index, name in enumerate(reference_videos):
             add_source(f"reference_video_{index}", name, "reference video")
         add_source("reference_audio", item.get("reference_audio_name"), "reference audio")
+        if (item.get("mode") or mode) == "reference":
+            add_source("audio", item.get("source_audio_name"), "locked soundtrack")   # issue #107 locked soundtrack
         if not source_assets and item.get("input_name"):
             add_source("image", item.get("input_name"), "image")
     elif mode in ("interpolate", "upscale", "edit"):

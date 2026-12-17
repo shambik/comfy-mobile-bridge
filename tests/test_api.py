@@ -375,6 +375,47 @@ class JobApiTests(unittest.TestCase):
         self.assertEqual([a["field"] for a in frames_job["source_assets"] if a["field"].startswith("end_frame_")],
                          ["end_frame_0", "end_frame_1", "end_frame_2"])
 
+    def test_locked_soundtrack_on_a_reference_long_take(self):
+        # Issue #107: Ref2V + the song as the take's source timeline.
+        image = ("frame.png", b"image-placeholder", "image/png")
+        song = ("song.wav", b"RIFF", "audio/wav")
+        base = {"prompt": "a\n---\nb\n---\nc", "engine": "singularity", "workflow_variant": "skin_god", "steps": "8",
+                "attention_mode": "int8", "aspect_ratio": "16:9", "megapixels": "1.5", "duration": "15",
+                "mode": "reference", "skin_options": json.dumps({"parts": 3})}
+
+        def post(files, **extra):
+            return self.client.post("/api/jobs", data={**base, **extra}, files=files, headers={"X-CSRF-Token": self.token})
+        names = iter([("C:/safe/p%d.png" % i, "p%d.png" % i) for i in range(20)])
+        lengths = iter([16.0, 5.0, 16.0, 16.0, 16.0])
+        with patch("backend.main.singularity_ready", return_value=True), \
+             patch("backend.main.save_image", new=AsyncMock(side_effect=lambda *_a, **_k: next(names))), \
+             patch("backend.main.save_audio", new=AsyncMock(return_value=("C:/safe/song.wav", "song.wav"))), \
+             patch("backend.main.probe_audio_duration", side_effect=lambda *_a: next(lengths)), \
+             patch("backend.main.trim_audio") as trim:
+            locked = post([("image", image), ("reference_images", image), ("audio", song)])
+            too_short = post([("image", image), ("audio", song)])
+            offset = post([("image", image), ("audio", song)], audio_start="3")
+            single = post([("image", image), ("audio", song)], duration="5", skin_options=json.dumps({"parts": 1}))
+            silent = post([("image", image), ("audio", song)], no_audio="true")
+        self.assertEqual(locked.status_code, 200, locked.text)
+        # Issue #107: a single take locks the song too (Native AudioLock on the Ref2V latent)
+        self.assertEqual(single.status_code, 200, single.text)
+        for name, response in {"too_short": too_short, "offset": offset, "silent": silent}.items():
+            with self.subTest(name):
+                self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("must cover", too_short.text)
+        trim.assert_not_called()   # the whole file is the take's clock, never a trimmed window
+        job = db_module.get_job(locked.json()["created"][0])
+        connection = sqlite3.connect(self.path)
+        try:
+            row = connection.execute("SELECT mode, source_audio_name, reference_audio_name FROM jobs WHERE id=?",
+                                     (job["id"],)).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(row, ("reference", "song.wav", None))
+        self.assertIn({"field": "audio", "kind": "locked soundtrack", "name": "song.wav"},
+                      [{k: a[k] for k in ("field", "kind", "name")} for a in job["source_assets"]])
+
     def test_pika_turbo_is_persisted_and_keeps_its_tested_length(self):
         files = {"image": ("face.png", b"image-placeholder", "image/png")}
         data = {"prompt": "A fighter turns to camera", "mode": "opening", "engine": "pika", "workflow_variant": "turbo4",

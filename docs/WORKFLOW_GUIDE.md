@@ -969,6 +969,16 @@ LTX group dances: LTX moves everyone in a group with one shared motion, so give 
 different move; a character drawn mid-air floats for the whole clip; a dense far crowd freezes, so draw a few big close
 extras; low-passed lip-sync audio makes characters freeze, so always send the real track.
 
+**Locked soundtrack** (issue #107, Singularity reference, single take or long take): upload a song in the "פסקול נעול
+(שיר)" box and the take moves, and the singer lip-syncs, to it; the take keeps the song as its sound. A single take locks
+it with Native AudioLock on the Ref2V latent, as lip-sync does; a long take uses it as Context-Loop's source timeline,
+each part getting its window. The file starts where the take starts and must cover the whole take (a long take covers
+what it delivers: part 1 plus each later part's new frames); trim the song window before uploading. Measured in the lab:
+every Ref2V shot of the Kage no Yaiba music video (52 sources, 1632x928, God and Pika flow, single 5 s takes and 2-3 part
+long takes, 2026-12-13..17), lips on the vocal, dancers and players on the beat. To keep a mouth shut over sung words,
+upload the window with the vocals swapped for the instrumental stem; muting the window leaves the take silent and the
+mouth still moves.
+
 ## H3 Context Loop audio choices on the RTX 3080
 
 Use **Generate audio** in the three-part Singularity Reference Context Loop when

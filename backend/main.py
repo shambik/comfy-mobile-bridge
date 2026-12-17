@@ -42,7 +42,7 @@ from .db import (connect, count_jobs, find_jobs, get_job, get_sequence, init_db,
 from .generation import (LONG_TAKE_PART_SECONDS, LONG_TAKE_PROMPT_LIMIT, LTX_DURATION_RANGE, LTX_REFERENCE_MAX_DURATION,
                          OMNI_DURATION_RANGE, PIKA_TURBO4_MAX_DURATION, SKIN_DURATION_RANGE, SKIN_MAX_SECONDS,
                          normalize_generation_settings, normalize_skin_options)
-from .workflows import (LONG_TAKE_END_FRAMES_MAX, LONG_TAKE_SEPARATOR, long_take_delivered_frames, long_take_wide, SKIN_PEOPLE_LORA, long_take_parts, long_take_saved_parts, skin_loras,
+from .workflows import (h3_frame_count, LONG_TAKE_END_FRAMES_MAX, LONG_TAKE_SEPARATOR, long_take_delivered_frames, long_take_wide, SKIN_PEOPLE_LORA, long_take_parts, long_take_saved_parts, skin_loras,
                         skin_prompt)
 from .config import OUTPUT as COMFY_OUTPUT
 from .h3_still import H3StillError, delete_h3_still, get_h3_still, has_active_h3_still, inspect_h3_still, start_h3_still
@@ -2926,7 +2926,9 @@ async def create_jobs(
                 raise HTTPException(400, "Cuts are for long takes")
             if mode == "lip_sync" and (first_frame or last_frame):
                 raise HTTPException(400, "A lip-sync long take runs without opening or closing frames")
-            if mode == "lip_sync":
+            if mode == "lip_sync" or (mode == "reference" and audio):
+                # Issue #107: a Singularity reference long take with an uploaded song locks it the same way, so the
+                # lips and the movement follow the song (Ref2V + song).
                 # Issue #88: Context-Loop locks the voice track to the take's clock: it must cover what the take
                 # delivers (part 1 plus each later part's new frames), which is shorter than parts x length.
                 long_take_audio_seconds = long_take_delivered_frames(
@@ -2974,8 +2976,19 @@ async def create_jobs(
         raise HTTPException(400, "Lip-sync requires an uploaded audio track")
     if mode == "lip_sync" and no_audio:
         raise HTTPException(400, "Lip-sync always keeps the uploaded audio")
-    if mode != "lip_sync" and audio:
-        raise HTTPException(400, "Uploaded audio is available in lip-sync mode only")
+    # Issue #107 locked soundtrack: a long take locks the song through Context-Loop; a single take locks it with Native
+    # AudioLock on the Ref2V latent, as lip-sync does. The file starts where the take starts and covers all of it.
+    locked_soundtrack = (mode == "reference" and audio is not None and generation.engine == "singularity"
+                         and bool(skin_options_value) and skin_options_value["parts"] >= 1)
+    if locked_soundtrack and skin_options_value["parts"] == 1:
+        long_take_audio_seconds = h3_frame_count(duration) / 24
+    if locked_soundtrack and no_audio:
+        raise HTTPException(400, "A locked soundtrack keeps the uploaded audio")
+    if locked_soundtrack and (audio_start or audio_pretrimmed or audio_duration is not None):
+        raise HTTPException(400, "A locked soundtrack starts at the beginning of the uploaded file and covers the take")
+    if mode != "lip_sync" and audio and not locked_soundtrack:
+        raise HTTPException(400, "Uploaded audio is available in lip-sync mode or as a locked soundtrack "
+                                 "(Singularity reference)")
     if mode != "lip_sync" and audio_pretrimmed:
         raise HTTPException(400, "Pretrimmed audio is available in lip-sync mode only")
     if audio_original_start is not None:
@@ -3141,7 +3154,13 @@ async def create_jobs(
             reference_audio_path, reference_audio_name = await save_audio(reference_audio)
             if reference_audio_path:
                 saved_paths.append(reference_audio_path)
-        if audio:
+        if audio and locked_soundtrack:
+            source_audio_path, source_audio_name = await save_audio(audio, allow_longer=True)
+            if source_audio_path:
+                saved_paths.append(source_audio_path)
+            if not source_audio_path or probe_audio_duration(Path(source_audio_path)) + 0.001 < (long_take_audio_seconds or 0):
+                raise HTTPException(400, f"The locked soundtrack must cover {long_take_audio_seconds or 0:.3f} seconds")
+        elif audio:
             source_audio_path, source_audio_name = await save_audio(audio, allow_longer=True)
             if source_audio_path:
                 saved_paths.append(source_audio_path)

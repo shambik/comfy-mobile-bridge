@@ -1226,6 +1226,9 @@ function App() {
 
   // Issue #88: Context-Loop locks a lip-sync long take's voice track to the take's clock, so its window is what the take
   // delivers (part 1 + each later part's new frames), shorter than parts x length. (Singularity has no engine fallback.)
+  // Issue #107: a Singularity reference take (single or long) can carry a song as locked audio, so the lips and the
+  // movement follow it and the take keeps it as its sound. The file must start where the take starts.
+  const lockedSoundtrackOn = mode === 'reference' && preferences.engine === 'singularity' && preferences.skinTier !== 'skin_app'
   const lipSyncLongTakeParts = mode === 'lip_sync' && preferences.engine === 'singularity' && preferences.skinTier !== 'skin_app' ? (preferences.skinOptions.parts ?? 1) : 1
   const lipSyncWindow = lipSyncLongTakeParts > 1
     ? longTakeDeliveredSeconds(lipSyncLongTakeParts, preferences.skinOptions.part_seconds === 15 ? 'hard' : preferences.skinOptions.continuity ?? 'visual', preferences.skinOptions.part_seconds ?? LONG_TAKE_PART_SECONDS, preferences.skinOptions.part_cuts ?? [])
@@ -1948,6 +1951,7 @@ function App() {
         referenceImages.forEach(file => form.append('reference_images', file))
         referenceVideos.forEach(file => form.append('reference_videos', file))
         if (referenceAudio) form.set('reference_audio', referenceAudio)
+        if (lockedSoundtrackOn && lipSyncAudio) form.set('audio', lipSyncAudio)   // issue #107 locked soundtrack
       }
       await mutate('/api/jobs', 'POST', form, sessionToken)
       setPrompt(''); setReferenceImages([]); setReferenceVideos([]); setReferenceAudio(null); setLipSyncAudio(null); setOpeningFrame(null); setClosingFrame(null); setEndFrames([]); setBatch(false); setConnected(false); setAudioTrimStart(0)
@@ -2216,6 +2220,8 @@ function App() {
           <MultiImageDropzone files={referenceImages} onChange={setReferenceImages} single={effectiveEngine === 'ltx'} />
           {effectiveEngine !== 'ltx' && <VideoDropzone files={referenceVideos} onChange={setReferenceVideos} />}
           {effectiveEngine !== 'ltx' && <AudioDropzone file={referenceAudio} onChange={setReferenceAudio} disabled={isRecording} />}
+          {lockedSoundtrackOn && <AudioDropzone file={lipSyncAudio} onChange={file => { setLipSyncAudio(file); if (file) setNoAudio(false) }}
+            label="פסקול נעול (שיר)" hint="השפתיים והתנועה הולכות עם השיר · הקובץ מתחיל בתחילת הטייק ומכסה את כולו" disabled={sending} />}
         </div>
         {effectiveEngine === 'singularity' && referenceImages.length > 0 && <ReferenceRolesPanel files={referenceImages} roles={referenceRoles} crops={referenceCrops} onRoles={setReferenceRoles} onCrops={setReferenceCrops}
           outputArea={SKIN_SIZES[skinMegapixels][skinAspect][0] * SKIN_SIZES[skinMegapixels][skinAspect][1]} refSize={preferences.skinOptions.ref_size ?? 'max'} longTake={longTakeParts > 1} />}
