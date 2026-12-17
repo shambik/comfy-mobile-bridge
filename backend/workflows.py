@@ -778,6 +778,7 @@ def singularity_workflow(
     include_audio: bool = True,
     steps: int = 8,
     options: dict | None = None,
+    locked_audio_name: str | None = None,
 ):
     """One pass of the Prompt Mastery "Most Realistic Skin" setup (8 steps by default), in any H3 mode.
 
@@ -788,9 +789,12 @@ def singularity_workflow(
     as the app's Turbo flows do. The video decode is tiled with the 10 GB settings.
     """
     lip_sync = mode == "lip_sync"
+    # Issue #107 locked soundtrack, single take: reference mode locks the uploaded song with Native AudioLock
+    # exactly like lip-sync, so the take moves (and sings) to its window of the song and keeps it as its sound.
+    locked = mode == "reference" and bool(locked_audio_name)
     condition = "136" if mode == "reference" else "104"
     nodes = _common_decode(condition, "130", {"id": "130", "scheduler": "130"}, seed, prefix,
-                           reference=True, include_audio=include_audio and not lip_sync)
+                           reference=True, include_audio=include_audio and not lip_sync and not locked)
     options = {**SKIN_DEFAULT_OPTIONS, **(options or {})}
     nodes["11"]["inputs"]["vae_name"] = FUSED_VIDEO_VAE
     nodes["10"] = {"class_type": "VAEDecodeTiled", "inputs": {
@@ -820,8 +824,8 @@ def singularity_workflow(
                 "model": model, "lora_name": lora, "strength_model": strength}}
         model = [node_id, 0]
     latent = [condition, 1]
-    if lip_sync:
-        nodes["23"] = {"class_type": "LoadAudio", "inputs": {"audio": audio_name}}
+    if lip_sync or locked:
+        nodes["23"] = {"class_type": "LoadAudio", "inputs": {"audio": audio_name if lip_sync else locked_audio_name}}
         nodes["170"] = {"class_type": "MiniMaxH3NativeAudioLock", "inputs": {
             "model": model, "av_latent": [condition, 1], "audio_vae": ["24", 0], "audio": ["23", 0]}}
         model, latent = ["170", 0], ["170", 1]

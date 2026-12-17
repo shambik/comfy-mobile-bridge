@@ -355,6 +355,37 @@ class LongTakeTests(unittest.TestCase):
         self.assertEqual(lip["306"]["inputs"]["audio_vae"], ["24", 0])
         self.assertEqual(dangling(lip), [])
 
+    def test_locked_soundtrack_keeps_the_references(self):
+        # Issue #107: a reference long take with the song as its source timeline keeps every picture.
+        from backend.worker import locked_soundtrack_path
+        base = singularity_workflow("x", 5, 1, "p", "skin_god", 1632, 928, ["frame.png", "face.png"], mode="reference",
+                                    steps=8)
+        song = locked_soundtrack_path({"mode": "reference", "source_audio_path": "D:\\in\\song.wav"}, 3)
+        graph = long_take_workflow(base, ["a", "b", "c"], 1, 8, 1632, 928, "run", source_audio_path=song)
+        self.assertEqual(graph["314"]["inputs"]["audio_path"], "D:/in/song.wav")
+        self.assertEqual(graph["300"]["inputs"]["audio_profile"], "Lip-sync to source audio")
+        self.assertEqual(sorted(n["inputs"]["image"] for n in graph.values() if n["class_type"] == "LoadImage"),
+                         ["face.png", "frame.png"])
+        self.assertIsNone(locked_soundtrack_path({"mode": "reference", "source_audio_path": "D:/in/song.wav"}, 1))
+        self.assertIsNone(locked_soundtrack_path({"mode": "reference"}, 3))
+        self.assertIsNone(locked_soundtrack_path({"mode": "text", "source_audio_path": "D:/in/song.wav"}, 3))
+
+    def test_locked_soundtrack_on_a_single_take(self):
+        # Issue #107: a single Ref2V take locks the song with Native AudioLock, as lip-sync does, keeps
+        # every picture and saves the song as its sound.
+        graph = singularity_workflow("x", 5, 1, "p", "skin_god", 1632, 928, ["frame.png", "face.png"],
+                                     mode="reference", steps=8, locked_audio_name="song.wav")
+        self.assertEqual(graph["23"], {"class_type": "LoadAudio", "inputs": {"audio": "song.wav"}})
+        self.assertEqual(graph["170"]["class_type"], "MiniMaxH3NativeAudioLock")
+        self.assertEqual(graph["170"]["inputs"]["av_latent"], ["136", 1])
+        self.assertEqual(graph["14"]["inputs"]["latent_image"], ["170", 1])
+        self.assertEqual(graph["91"]["inputs"]["audio"], ["170", 2])
+        self.assertNotIn("ref_audios.ref_audio_0", graph["136"]["inputs"])
+        self.assertEqual(sorted(n["inputs"]["image"] for n in graph.values() if n["class_type"] == "LoadImage"),
+                         ["face.png", "frame.png"])
+        plain = singularity_workflow("x", 5, 1, "p", "skin_god", 1632, 928, ["frame.png"], mode="reference", steps=8)
+        self.assertNotIn("170", plain)
+
     def test_lip_sync_window_is_the_delivered_length(self):
         from backend.workflows import long_take_delivered_frames
         self.assertEqual(long_take_delivered_frames(2, "visual", 5), 243)   # the lab's 10.1 s source

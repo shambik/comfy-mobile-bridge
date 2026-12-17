@@ -77,6 +77,14 @@ def history_retry_phase(sampling_started: float | None) -> dict:
     return {} if sampling_started is not None else {"phase": "starting"}
 
 
+def locked_soundtrack_path(job: dict, long_parts: int) -> str | None:
+    """Issue #107 locked soundtrack: a Singularity reference long take with an uploaded song gets it as
+    Context-Loop's source timeline, so each part lip-syncs to its window of the song (Ref2V + song)."""
+    if long_parts > 1 and job.get("mode") == "reference" and job.get("source_audio_path"):
+        return Path(job["source_audio_path"]).as_posix()
+    return None
+
+
 class QueueWorker:
     def __init__(self):
         self.comfy = ComfyClient()
@@ -1113,6 +1121,8 @@ class QueueWorker:
                     audio_name=None if long_lip_sync else job.get("reference_audio_name"),
                     include_audio=not bool(job.get("no_audio")),
                     steps=job["steps"], options=skin_options,
+                    locked_audio_name=job.get("source_audio_name") if long_parts == 1 and job["mode"] == "reference"
+                    else None,
                 )
                 if long_parts > 1:
                     # Issue #65: the same graph, run part by part through Context-Loop.
@@ -1127,7 +1137,8 @@ class QueueWorker:
                         part_seconds=int((skin_options or {}).get("part_seconds") or LONG_TAKE_PART_SECONDS),
                         end_frame_names=end_frames or None,
                         cuts=list((skin_options or {}).get("part_cuts") or []) or None,
-                        source_audio_path=(INPUT / job["reference_audio_name"]).as_posix() if long_lip_sync else None)
+                        source_audio_path=(INPUT / job["reference_audio_name"]).as_posix() if long_lip_sync
+                        else locked_soundtrack_path(job, long_parts))
                     if int((skin_options or {}).get("part_seconds") or LONG_TAKE_PART_SECONDS) >= 7:
                         workflow = apply_memory_nodes(workflow)  # issue #84
             if single_job_needs_memory_nodes(pika, int((skin_options or {}).get("parts") or 1), job["duration"]):
