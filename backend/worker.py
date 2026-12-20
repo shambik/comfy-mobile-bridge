@@ -35,6 +35,7 @@ from .post_process import (H3_DETAIL, VISUAL_ENHANCER_TIMEOUT_SECONDS, chunk_cut
                            chunk_keep, decimate_command, h3_detail_workflow, needs_rate_step, post_node_classes, post_required_files,
                            post_process_workflow, uses_visual_enhancer, visual_enhancer_command,
                            visual_enhancer_finish_command, spare_frames_command, h3_detail_trim_command,
+                           source_sound_commands,
                            LTX_UPSCALE, ltx_join_command, ltx_piece_command, ltx_pin_command, ltx_upscale_workflow)
 from .workflows import (long_take_info, long_take_saved_count, long_take_saved_parts, long_take_start_clip, graph_spec_workflow, official_ltx_template_workflow, workflow_node_values, apply_attention_mode, apply_steady_memory, attention_node_classes, steady_memory_needed, STEADY_MEMORY_NODE,
                         apply_int8_decode, int8_decode_needed,
@@ -71,6 +72,12 @@ class ReferenceSheetShown(RuntimeError):
         super().__init__(f"The clip showed the reference sheet in frames {frames[0]}-{frames[-1]}")
         self.video = video
         self.check = check
+
+
+def post_saved_without_sound(options: dict) -> bool:
+    """Whether the post graph saved the picture alone and the source's sound must be copied back (issue #119): every
+    graph that only passes the source's sound through. Change what they say mixes a new voice in its graph and keeps it."""
+    return bool(options.get("audio")) and not (options.get("method") == H3_EDIT and options.get("task") == "words")
 
 
 def history_retry_phase(sampling_started: float | None) -> dict:
@@ -1623,6 +1630,9 @@ class QueueWorker:
             if job["engine"] == "post" and post_options and needs_rate_step(post_options):
                 # RIFE 60 fps (issue #52): the graph made 120 fps; keep every second frame, on the CPU.
                 await self._decimate_output(video, post_options)
+            if job["engine"] == "post" and post_options and post_saved_without_sound(post_options):
+                # Issue #119: the graph saved the picture alone; put the source's own sound back.
+                await self._restore_source_sound(video, INPUT / job["input_name"])
             probe = await asyncio.to_thread(
                 media_probe, video, require_audio=not bool(job.get("no_audio"))
             )
@@ -1767,6 +1777,27 @@ class QueueWorker:
             raise RuntimeError("Could not trim the H3 detail clip back to its length: "
                                + (out.stderr.strip().splitlines() or ["unknown"])[-1])
         part.replace(video)
+
+    @staticmethod
+    async def _restore_source_sound(video, source: Path):
+        """Replace a post-process clip saved without sound by the same picture with the source's sound (issue #119)."""
+        video = Path(video)
+        probe = await asyncio.to_thread(subprocess.run, ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                        "-of", "default=nw=1:nk=1", str(video)], capture_output=True, text=True, timeout=60)
+        try:
+            seconds = float(probe.stdout.strip())
+        except ValueError:
+            raise RuntimeError("Could not read the processed clip's length: " + (probe.stderr.strip() or "no duration"))
+        part = video.with_name(video.stem + "_sound_part.mp4")
+        errors = []
+        for command in source_sound_commands(video, source, part, seconds):
+            out = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=900)
+            if not out.returncode and part.is_file():
+                part.replace(video)
+                return
+            part.unlink(missing_ok=True)
+            errors.append((out.stderr.strip().splitlines() or ["unknown"])[-1])
+        raise RuntimeError("Could not put the source's sound back on the clip: " + " / ".join(errors))
 
     @staticmethod
     async def _decimate_output(video, options: dict):

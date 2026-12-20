@@ -427,8 +427,7 @@ def motion_workflow(options: dict, video_name: str, prefix: str, seed: int) -> d
          "44": {"class_type": "SaveVideo", "inputs": {"filename_prefix": prefix, "video": ["43", 0], "format": "mp4",
                                                       "format.codec": "h264", "format.codec.encoding": "re-encode",
                                                       "format.codec.encoding.crf": 12.0}}}
-    if options.get("audio"):
-        g["43"]["inputs"]["audio"] = ["2", 1]
+    # saved without sound; the bridge copies the source's sound back (issue #119, post_process.source_sound_commands)
     return g
 
 
@@ -583,9 +582,8 @@ def edit_workflow(options: dict, video_name: str, prefix: str, seed: int) -> dic
                                                     "positive": ["14", 0], "negative": ["15", 0],
                                                     "latent_image": ["13", 1], "denoise": 1.0}}
     g["41"] = {"class_type": "VAEDecode", "inputs": {"samples": ["30", 0], "vae": ["4", 0]}}
+    # saved without sound; the bridge copies the source's sound back (issue #119, post_process.source_sound_commands)
     g["43"] = {"class_type": "CreateVideo", "inputs": {"images": ["41", 0], "fps": float(EDIT_FPS)}}
-    if options.get("audio"):
-        g["43"]["inputs"]["audio"] = ["2", 1]
     g["44"] = {"class_type": "SaveVideo", "inputs": {"video": ["43", 0], "filename_prefix": prefix, "format": "mp4",
                                                      "format.codec": "h264", "format.codec.encoding": "re-encode",
                                                      "format.codec.encoding.crf": 12.0}}
