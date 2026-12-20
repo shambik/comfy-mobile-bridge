@@ -74,6 +74,35 @@ class ReferenceSheetShown(RuntimeError):
         self.check = check
 
 
+# Issue #123: a ComfyUI that dies mid-job can leave its process behind (one thread, no CPU, its port refusing connections),
+# which counted as alive, so the job waited until it was canceled by hand (lab 66e962eb on 2026-11-26, f793f4d9 and
+# 6fd9bcdd on 2026-12-20). A busy ComfyUI times out; it does not refuse connections. When every request is refused this
+# long in a row, the job fails and ComfyUI is restarted before the next one.
+COMFY_REFUSED_DEAD_SECONDS = 60
+
+
+class RefusalClock:
+    """How long ComfyUI has refused every connection in a row (issue #123); 0 while it answers or only times out."""
+
+    def __init__(self):
+        self.since: float | None = None
+
+    def note(self, refused: bool) -> float:
+        if not refused:
+            self.since = None
+            return 0.0
+        now = time.monotonic()
+        if self.since is None:
+            self.since = now
+        return now - self.since
+
+
+def comfy_dead_error(seconds: float, process_pid) -> RuntimeError:
+    left = f" (its process {process_pid} is still there)" if process_pid else ""
+    return RuntimeError(f"ComfyUI refused every connection for {int(seconds)} s while this generation was running{left}: "
+                        "it most likely crashed. The bridge restarts ComfyUI before the next job.")
+
+
 def post_saved_without_sound(options: dict) -> bool:
     """Whether the post graph saved the picture alone and the source's sound must be copied back (issue #119): every
     graph that only passes the source's sound through. Change what they say mixes a new voice in its graph and keeps it."""
@@ -112,6 +141,8 @@ class QueueWorker:
         # Issue #82, the user's rule: after a spill or a spill-rule cancel, ComfyUI is stopped and started again
         # before the next job (comfy_restart_required alone only makes sure it is running).
         self.spill_restart_pending = False
+        # Issue #123: ComfyUI refused every connection mid-job; stop what is left of it and start it again first.
+        self.crash_restart_pending = False
         # ComfyUI prompts survive a bridge restart.  Recovery uses this map to
         # resume those prompts instead of submitting duplicate generations.
         self.recovered_prompts: dict[str, dict[str, str | None]] = {}
@@ -163,6 +194,18 @@ class QueueWorker:
         except (httpx.HTTPError, asyncio.TimeoutError, ValueError) as exc:
             return None, exc
 
+    async def _check_comfy_refusals(self, prompt_id: str, history_error, refusals: RefusalClock):
+        """Issue #123, for the piece and chunk loops: fail once ComfyUI has refused every connection for too long."""
+        refused, pid = False, None
+        if isinstance(history_error, httpx.ConnectError):
+            observation = await self._observe_comfy_prompt(prompt_id)
+            refused = bool(observation["queue_refused"]) and not observation["server_ready"]
+            pid = observation["process_pid"]
+        seconds = refusals.note(refused)
+        if seconds >= COMFY_REFUSED_DEAD_SECONDS:
+            self.crash_restart_pending = True
+            raise comfy_dead_error(seconds, pid)
+
     async def _observe_comfy_prompt(self, prompt_id: str) -> dict[str, object]:
         """Observe prompt liveness without treating a blocked HTTP endpoint as death.
 
@@ -175,12 +218,14 @@ class QueueWorker:
         queue_available = False
         queue_state: str | None = None
         queue_error: str | None = None
+        queue_refused = False
         try:
             payload = await self.comfy.queue()
             queue_available = True
             queue_state = ComfyClient.prompt_queue_state(payload, prompt_id)
         except Exception as exc:
             queue_error = self._error_text(exc)
+            queue_refused = isinstance(exc, httpx.ConnectError)   # refused outright, not a timeout (issue #123)
 
         server_ready = queue_available or await self.comfy.ready()
         process_pid = await asyncio.to_thread(self.comfy.discovered_pid)
@@ -188,6 +233,7 @@ class QueueWorker:
             "queue_available": queue_available,
             "queue_state": queue_state,
             "queue_error": queue_error,
+            "queue_refused": queue_refused,
             "server_ready": server_ready,
             "process_alive": process_pid is not None,
             "process_pid": process_pid,
@@ -642,8 +688,8 @@ class QueueWorker:
     async def loop(self):
         await self.reconcile()
         while not self.stopping:
-            if self.spill_restart_pending and not self.comfy_manual_stop:
-                self.spill_restart_pending = False
+            if (self.spill_restart_pending or self.crash_restart_pending) and not self.comfy_manual_stop:
+                self.spill_restart_pending = self.crash_restart_pending = False
                 try:
                     await self.comfy.shutdown()
                 except Exception:
@@ -1463,6 +1509,7 @@ class QueueWorker:
                 consecutive_history_failures = 0
                 consecutive_comfy_down_failures = 0
                 total_history_failures = 0
+                refusals = RefusalClock()   # issue #123
                 # Keep polling until Comfy reports completion, the prompt becomes
                 # unreachable, or the user cancels the job. Generation time is
                 # deliberately unbounded because H3 runtime varies sharply with
@@ -1496,6 +1543,8 @@ class QueueWorker:
                             consecutive_comfy_down_failures = 0
                         else:
                             consecutive_comfy_down_failures += 1
+                        refused_seconds = refusals.note(isinstance(history_error, httpx.ConnectError)
+                                                        and bool(observation["queue_refused"]) and not server_ready)
                         runtime.setdefault("comfy", {})["history_poll"] = {
                             "status": "retrying",
                             "consecutive_failures": consecutive_history_failures,
@@ -1506,10 +1555,16 @@ class QueueWorker:
                             "process_alive": process_alive,
                             "process_pid": process_pid,
                             "consecutive_comfy_down_failures": consecutive_comfy_down_failures,
+                            "refused_seconds": round(refused_seconds, 1),
                             "total_failures": total_history_failures,
                             "last_error": poll_error,
                             "last_attempt_at": now_iso(),
                         }
+                        if refused_seconds >= COMFY_REFUSED_DEAD_SECONDS:
+                            runtime["comfy"]["history_poll"]["status"] = "dead"
+                            update_job(job["id"], runtime=runtime)
+                            self.crash_restart_pending = True
+                            raise comfy_dead_error(refused_seconds, process_pid if process_alive else None)
                         # Do not fail solely because /history and /system_stats
                         # timed out.  Only terminalize after the queue endpoint is
                         # also unavailable and neither the configured process nor
@@ -1542,6 +1597,7 @@ class QueueWorker:
                         update_job(job["id"], runtime=runtime, error=None)
                         consecutive_history_failures = 0
                         consecutive_comfy_down_failures = 0
+                        refusals.note(False)
 
                     sample = await asyncio.to_thread(gpu_sample, comfy_pid)
                     rule_now = time.monotonic()
@@ -1882,10 +1938,12 @@ class QueueWorker:
                 runtime.setdefault("comfy", {}).setdefault("prompt_ids", []).append(prompt_id)
                 runtime["comfy"]["prompt_id"] = prompt_id
                 update_job(job["id"], prompt_id=prompt_id, runtime=runtime)
+                refusals = RefusalClock()
                 while True:
                     if job["id"] in self.cancelled:
                         raise RuntimeError("Generation canceled")
-                    history, _ = await self._read_comfy_history(prompt_id)
+                    history, history_error = await self._read_comfy_history(prompt_id)
+                    await self._check_comfy_refusals(prompt_id, history_error, refusals)
                     status = (history or {}).get("status", {})
                     errors = [m for m in status.get("messages", []) if m and m[0] == "execution_error"]
                     if errors:
@@ -2022,10 +2080,12 @@ class QueueWorker:
                     runtime.setdefault("comfy", {}).setdefault("prompt_ids", []).append(prompt_id)
                     runtime["comfy"]["prompt_id"] = prompt_id
                     update_job(job["id"], prompt_id=prompt_id, runtime=runtime)
+                    refusals = RefusalClock()
                     while True:
                         if job["id"] in self.cancelled:
                             raise RuntimeError("Generation canceled")
-                        history, _ = await self._read_comfy_history(prompt_id)
+                        history, history_error = await self._read_comfy_history(prompt_id)
+                        await self._check_comfy_refusals(prompt_id, history_error, refusals)
                         status = (history or {}).get("status", {})
                         errors = [m for m in status.get("messages", []) if m and m[0] == "execution_error"]
                         if errors:
