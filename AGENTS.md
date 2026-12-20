@@ -16,6 +16,7 @@ used from a phone over Tailscale. Tuned for an RTX 3080 with 10 GB of VRAM.
 5. `.agents/skills/git-standards/SKILL.md` before any Git operation.
 6. `docs/ltx-2.5-ia2v-workflow.md` before changing anything LTX.
 7. `docs/APPROVED_LOOKS.md` before writing prompts or choosing a recipe for any realistic render.
+8. `docs/handbook/README.md` for how to do each job; `docs/journey/` for what was tried and how it went.
 
 ## Working rules
 
