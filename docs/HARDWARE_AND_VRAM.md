@@ -231,3 +231,21 @@ Tried without effect on the stall: unloading before sampling, the fp16 VAE, `--r
 `--disable-nvml-pressure`, `empty_cache` on slowdown, a preallocated pool, a 0.2 GB VBAR cap, async offload off alone, and
 waits only after each block. Sparse attention stays refused for Pika opening and first + last: it was not retested.
 
+## Known runtime failure modes (measured 2026-12-19/20)
+
+### PyAV 19.0.2 / `avcodec-63.dll` `SaveVideo` native crash on post-process jobs
+
+Measured on ComfyUI `0.45.6` (`venv045`, `av==19.0.2`, `torch==2.11.0+cu130`) during `h3detail` `1920×1080` runs (`f793f4d9`, `6fd9bcdd`):
+
+- **Symptoms:** `MMH3UltimateUpscale` (`~170 s`, `289 W`), `VAEDecodeTiled` (`~38 s`), `ImageScale` (`~10.5 s`), and `CreateVideo` all complete cleanly at full GPU speed. Then `SaveVideo` creates a **0-byte MP4** and aborts natively inside `av.libs\avcodec-63-2756d4fffb772585dcdece87427716a4.dll` (Windows Event Log exception `0x40000015`, fault offset `0x000000000003e163`). ComfyUI becomes a zombie (`threads=1`, `0.000 s` CPU, GPU idle at `26 W`, HTTP port refusing connections), while its launcher parent stub and child hold `~18–20 GB` RAM and the TCP port until the launcher process tree is force-killed (`taskkill /F /T /PID <launcher_pid>`).
+- **Verified root cause (reproduced in isolation on CPU with `VideoFromComponents.save_to()`):** In ComfyUI's `comfy_api/latest/_input_impl/video_types.py`, when `audio_resampler is None` (`source_audio_sample_rate == output_rate`, e.g. `32000 Hz`), `SaveVideo` passes the entire audio waveform as one unchunked `av.AudioFrame` into `audio_stream.encode(frame)`. Clips whose `32 kHz` sample count happens to be an exact `1024`-sample AAC multiple succeed (`0b2401b5`: `482,304` samples = `471 × 1024`), while non-multiples (`f793f4d9` / `6fd9bcdd`: `165,333` samples, `165,333 % 1024 = 469`) trigger the native `avcodec-63.dll` abort. Video-only `SaveVideo` (`audio=None`) passes 100% cleanly on the exact same clip.
+- **Workaround (no environment changes):** For post-process uploads (`h3detail` and `rife`, both of which use `CreateVideo` → `SaveVideo`), strip audio (`ffmpeg -c:v copy -an`) before uploading when the final edit mixes the untouched original clip audio. With `options["audio"] == False`, `h3detail` still feeds a silent track to H3's AV latent while omitting `CreateVideo`'s audio input; verified clean on `1c3ff630` (`h3detail`) and all 22 `2560×1440` `rife` clips (0 crashes). Possible fixes (none tested): feed the encoder 1024-sample frames, or another PyAV build. The app's ComfyUI 0.44 venv has the same `av==19.0.2`; whether app post jobs crash the same way was not tested.
+
+### Long-session ComfyUI RAM creep & Context-Loop Part 2 paging
+
+Measured on 2026-12-19/20 (RTX 3080 10 GB, 64 GB RAM, `--cache-ram 20`):
+
+- After ~32 jobs in one ComfyUI process without a restart, idle ComfyUI RAM climbed to `31 GB` and single 5 s peak RAM rose from `~44 GB` to `52.7 GB` for identical takes.
+- Context-Loop Part 2 needs `~3 GB` more than Part 1 (carrying Part 1's frames and audio), which pushed the 64 GB host into Windows paging (`b018a04e` with no reference image: `49 s/step` in Part 1 → `230 s` on step 1 of Part 2; `87ec9eca`: `48 s/step` → `117 → 159 → 320 s/step`, GPU starved at `100%` / `139 W` / `0%` memory load).
+- The same 3×5 s setup ran healthy earlier that day (`96b93266`, 15:44). After a restart 44.6 GB were free and the next jobs ran at normal speed. Only one long day was measured (trouble after about 32 jobs), so there is no tested job count: restart ComfyUI before a long take or a finishing batch when it has run many jobs. The bridge's spill check did not flag these two jobs.
+

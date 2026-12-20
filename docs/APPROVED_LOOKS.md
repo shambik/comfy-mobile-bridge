@@ -215,3 +215,45 @@ single 5 s takes) and 16 with the Pika H3 Flex ref2va LoRA, 6 steps, for the mov
 pure-fabric shots (it changes faces); characters RTX VSR 1920 -> H3 re-detail 0.45 (liked on `20adfa1d`,
 `f80ef2e7`) -> RTX VSR 2K -> RIFE x2. Finals are 2K 48 fps, never 1080 (user 12-16: "I said 2k"). Recipe and
 checks: lab docs/MUSIC_VIDEO_PLAYBOOK.md, "Finishing and delivery".
+
+---
+
+## Which flow to pick for realistic looks & natural movement (2026-12-20)
+
+Learned on the *A Slightly Better World* 2K 48 fps book trailer (lab, final cut `d9bfcfce`). The turning point
+(user 12-19: "these 2 looks much better", `9363bf83`, `9a05de97`) came when the takes switched from God + Pika 6 steps
+with scene stills to the realism keeper recipe below with one neutral sheet; not a clean A/B (pictures and prompts
+changed together). Full record: lab `docs/journey/BOOK_TRAILER_2026-12-20.md`.
+
+| Shot type | Recommended flow | Reference input | Notes / measured evidence |
+| --- | --- | --- | --- |
+| Single realistic character / dialogue / close-up (5 s, `1632×928`) | **Singularity God Ref2V** (`pruned int8`, `People Realism 1.0` + `Turbo v4 EMA-600 1.0`, `T8 8-step`, `beta`, `shift 12/3`, `int8`, `ref_size="max"`) | **Neutral 4-view studio character sheet** (`1344×768` for 1 person; two `1024×576` sheets = `1.18 MP` for 2 people) | Keeps identity, pores, natural breathing, and real-time gestures (`898b9d27`, `9d07b092`, `9363bf83`). Never use posed mid-action stills. |
+| Establishing / architectural / sci-fi / human-action shot (5 s, `1632×928`) | **Same Singularity God Ref2V (`T8 8-step`)** | **One calm architectural or calm seated still** (`ref_size="max"`) | Text-only shots came out softer (user 12-19: "maybe we should stick with ref2v"; `35870ee8` "smudgy and blurry"). Used on `f73b99ee`, `74e854ee`, `15d84367` ("pretty good"), `acfb243b`. Keep cinematic light in the still: flat-lit neutral stills were rejected ("all looked like shit"). |
+| Long take (`10–15 s`, `2×5 s` or `3×5 s`), one unbroken shot | **Singularity God Ref2V + Context-Loop** (`Visual continuity`, 22-frame overlap) | Same neutral character sheet(s) or calm scene still across all parts | Joins invisible on `311477b4`, `87ec9eca`, `b407347d` (no picture). Same setting, camera and sound text in every part (café recipe in `WORKFLOW_GUIDE.md`). |
+| Long take with cuts and new angles inside it | **Same, cuts written in the part prompts** (`part_cuts` continue), or `part_cuts` cut | Same | The user wanted cuts inside the take for the trailer, and it worked: `96b93266` (3×5 s, one 1344×768 sheet) has an invisible first join and a clean 180° reverse cut at the second; no spill. `part_cuts` cut on `9e7c5c07` left a 4-frame blend at the cut (frames 124-127), trimmed in the edit. |
+| Final 2K 48 fps realism finish | **Direct RTX VSR `2560×1440` → cut-aware RIFE 4.26 ×2 (`48 fps`)** | Finished 24 fps clips (video-only `-an` into RIFE to avoid PyAV crash; mix untouched original audio in edit) | User saw no worthwhile gain from `H3 Detail 0.45` (`1c3ff630`) vs direct RTX 2K on realism shots. |
+
+Camera moves that worked came from one picture plus the prompt: the 30 m crane up from the bed (`ca184a99`) used only
+Margo's sheet.
+
+### Rejected on the trailer
+- **First + last frames (frames mode)** (`87605554`, `0a82aa4d`, PRISM + Pika flow): impossible doors and a car out of
+  nowhere, houses changing mid-clip. The user's rule for the project: "NO FIRST LAST FLOWS!!!!! ... ONLY SINGULARITY
+  REALISM".
+- **Start and end pictures in Ref2V** (`5a8e6836`, `ab5888b8`, God + Pika 6 steps, ref size match): both pictures are
+  only references, so the start and end are not guaranteed. "she changes in the transition and also the quality is not
+  good"; "the door opens from the wrong way and it has double door". Not tested on T8 8 steps; the user wants more tests
+  before a guide.
+- **PRISM** was tried only as first + last above; it was not compared with God on reference shots here.
+- **Posed mid-action reference stills** (`23425ecc` frozen runner, `f71c2440` glued hospital clipboard): H3 locks limbs and held objects in place. Always start from neutral character sheets or calm seated/standing stills.
+- **Crowded/foggy `T2V` wide shots & muddy outdoor close-ups** (`35870ee8` smudgy skygrid, `6d8a1a5d` foggy street Michael rejected in favor of indoor golden-window chiaroscuro `898b9d27`; `86dd288c` low quality).
+- **Closed-mouth animal audio**: H3 often generates loud cat yowls while the animal's mouth stays shut; write explicit quiet ambient soundscapes (`no yowling/meowing`) or gate/strip animal tracks in assembly.
+
+### Realism prompt & sound discipline
+- Always use the structured Ref2V layout (`r34l1sm` on line 1 → `subject_definitions` → `summary` → `retention_analysis` → timed `[Shot 1]` `detailed_description` → detailed `overall_soundscape` → `non_diegetic_music`).
+- Explicitly specify **full real-time 24 fps speed ("never slow motion")**, physical weight/micro-actions (hands, breathing, off-lens eyeline, footsteps), named continuous camera motion (Steadicam glide, crane rise, 180° orbit), and rich natural foley in `overall_soundscape` so native H3 audio sounds grounded.
+- Keep on-screen character voices **100% native H3** (never swap on-screen actors to external TTS); reserve external TTS strictly for outside-the-film narrator voiceover in clean non-dialogue runways.
+
+### *A Slightly Better World* — 2K 48 fps Book Trailer (user 2026-12-20)
+Final master `ASBW_Final_2K_48fps_DirectorsCut_v2.mp4` (`2560×1440 @ 48 fps`, `113.96 s`, Vault `d9bfcfce`). Built from 22 unique zero-repeat Singularity God Ref2V / Context-Loop takes (`f73b99ee` rainy-night establishing glide, `311477b4` 2-char doorway row, `9ec1ed3b`, `9363bf83`, `ca184a99`, `3eb42d19`, `c2fafa6c`, `07f2c79a`, `7f915a36` (user 12-19: "doesnt look good, low quality and boring"; stayed in the cut without a new verdict), `b8688189`, `74e854ee`, `b087caec`, `b58b99c3`, `65743a39`, `b407347d`, `acfb243b`, `280516ed`, `15d84367`, `87ec9eca`, `9d07b092`, `96b93266`, `898b9d27`, `c2346808`), Direct RTX VSR 2K → RIFE 4.26 ×2, plus native `2560×1440 @ 48 fps` HyperFrames cards, broadcast HUDs, and a 3D hardcover book-cover finale.
+- **RIFE repeating-brick caveat (`acfb243b` / `5a886163`):** RIFE 4.26 optical flow warped repeating horizontal brick mortar lines at H3's 24-frame VAE steps (`24f = 52, 76, 100`), compounded by `1.15×` frame-dropping. Fixed cleanly at `1.00×` by replacing RIFE on that single rigid crane shot with `phaseCorrelate` rigid half-step `48 fps` interpolation from the pre-RIFE RTX 2K clip (`f85087f5`).

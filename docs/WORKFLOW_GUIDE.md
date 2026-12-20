@@ -1209,3 +1209,58 @@ MP4 were saved in the lab. FFmpeg decoded the whole clip, and the generated
 stem was measurable on both sides of the cut. The first run with the same
 branches took 134.9 s with the dialogue branch cached. The level adjustment
 took 7.7 s with both branches cached. User listening review is pending.
+
+## Realistic cinema Ref2V & 2K 48 fps finishing lessons (lab, 2026-12-20)
+
+Measured during the 22-shot *A Slightly Better World* book trailer (`d9bfcfce`,
+`2560×1440 @ 48 fps`, `113.96 s`). See `docs/APPROVED_LOOKS.md` ("Which flow to
+pick for realistic looks & natural movement") for the full engine/reference
+selection table and what was rejected (first + last frames, start and end
+pictures, posed mid-action stills, flat-lit stills).
+
+- **Pictures:** neutral pose (seated or standing, hands resting, lips closed) in
+  cinematic light; the action goes in the prompt. Posed mid-action stills froze
+  people and props (`765b1064`, `23425ecc`, `f71c2440`). Long takes: about
+  1.5 MP of 16:9 pictures in all; 0.05-0.12 MP strips looked low quality
+  (`22f38c95`, `d7780fae`).
+- **Start and end pictures (Picture 1 = start, Picture 2 = end) are untested on
+  the T8 recipe.** The two tries on God + Pika 6 steps (`5a8e6836`, `ab5888b8`)
+  were rejected for face changes and a double door.
+- **Direct RTX 2K → RIFE 4.26 ×2 over H3 Detail:** For realistic live-action
+  shots, `H3 Detail 0.45` (`1c3ff630`, `~6.2 min` per 5 s at `1080p`) showed no
+  user-visible gain over direct **RTX VSR `2560×1440`** (`~20–24 s` per 5 s) →
+  **cut-aware RIFE 4.26 ×2** (`~52–58 s` per 5 s at `2560×1440`).
+- **Trim long takes before heavy post-process:** Before running `h3detail` or
+  `rife` on 10–15 s Context-Loop takes (`CTX_15S`, `B3_MARKS`, `B5_RING_10S`),
+  trim to the exact used frame window (with a 4-frame safety margin) and store
+  `frame_offset`. RAM and post-process time shrink with the frames removed.
+- **Video-only post-process uploads (`-an`) to bypass PyAV `SaveVideo` crash:**
+  On ComfyUI `0.45.6` with `av==19.0.2`, `32 kHz` AAC audio whose sample count
+  is not a multiple of `1024` aborts `avcodec-63.dll` inside `SaveVideo` (see
+  `docs/HARDWARE_AND_VRAM.md`). Stripping audio (`-c:v copy -an`) before
+  submitting `h3detail`/`rife` jobs and reading audio from the untouched 24 fps
+  originals during assembly eliminated crashes across all 22 RIFE `2560×1440`
+  clips while preserving clean original audio.
+- **RIFE repeating-architecture artifact:** On fine repeating brick courses
+  during a vertical crane (`acfb243b`), RIFE 4.26 warped mortar lines at H3's
+  24-frame VAE steps (`24f = 52, 76, 100`), worsened by `1.15×` frame-dropping.
+  Keep `1.00×` speed and use rigid `phaseCorrelate` half-step `48 fps`
+  interpolation from the pre-RIFE RTX 2K clip on rigid architectural moves.
+- **Zero-drift 2K 48 fps assembly & motion graphics:**
+  - Decode exact integer frame ranges (`select='between(n,f0,f1-1)'`) and slice
+    audio output-side (`-i src -ss -t`) to eliminate cumulative A/V drift
+    (reduced `+485 ms` input-seek drift down to `+1.3–18 ms` across `114 s`).
+  - Stream frames directly into FFmpeg stdin with a small rolling tail buffer
+    for transitions (`< 1.5 GB` peak RAM at `2560×1440 @ 48 fps`, vs `~55 GB`
+    buffering all frames in memory).
+  - Author HyperFrames title cards and broadcast HUDs directly at native
+    `2560×1440` coordinates (`24` or `48 fps`) rather than CSS-wrapping a
+    `1632×928` template (which clipped the background canvas and shrank HUDs),
+    and composite cards/HUDs after upscaling/interpolation so text stays sharp.
+  - Keep on-screen dialogue 100% native H3 audio; place external narrator TTS
+    only in clean non-dialogue runways (`≥ 0.5 s` air). When using Gemini 3.8
+    Flash TTS via `gemini-tts.mjs`, put acting guidance in bracketed
+    `[Director note: ...]` inside the prompt instead of `--style` (which the
+    script prepends unbracketed and the model reads aloud). Avoid repetitive
+    filtered-noise whooshes on every cut; prefer beat-locked hard cuts with a
+    few slower (`0.42–0.62 s`) visually motivated transitions.
