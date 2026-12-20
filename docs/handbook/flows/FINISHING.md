@@ -45,16 +45,16 @@ one shot both ways before running a whole film through it.
 - 48 fps assembly: snap every in-point to `round(t*48)/48` and put `setpts=N/48/TB` first in each segment's filter, or
   one frame repeats at the joins.
 - Repair repeated frames with an optical-flow in-between, never across a cut.
-- **Post jobs on raw H3 clips can crash ComfyUI while saving (found 12-20).** Every step finishes, then `SaveVideo`
-  writes a 0-byte MP4, ComfyUI hangs (one thread, no CPU, GPU idle at ~26 W, its port refuses connections) and keeps
-  ~18-20 GB of RAM until its process tree is killed; the Windows Event Log shows a crash in PyAV's `avcodec-63.dll`.
-  Cause (reproduced on CPU by agy): when the clip's audio is already at the output rate (32 kHz), ComfyUI hands the whole
-  track to the AAC encoder as one frame, and PyAV 19.0.2 crashes unless the sample count is a multiple of 1024. A raw
-  5 s H3 clip has 124 / 24 x 32000 = 165,333 samples (not a multiple), so it crashes; `0b2401b5` happened to have
-  482,304 (471 x 1024) and passed. Seen on `f793f4d9` and `6fd9bcdd` (H3 detail, lab ComfyUI 0.45.6). Workaround: upload
-  the clip without audio (`ffmpeg -i in.mp4 -c:v copy -an out.mp4`) and take the sound from the original in the edit;
-  all 22 RIFE and the H3 detail clips then passed. The app's ComfyUI venv has the same PyAV 19.0.2: not tested there.
-  Looks like a spill from outside (GPU idle, job stuck), but it is a crash: check the log and the 0-byte file.
+- **Post jobs on raw H3 clips could crash ComfyUI while saving (found 12-20, fixed in #120 the same day).** Every step
+  finished, then `SaveVideo` wrote a 0-byte MP4 and ComfyUI died in `avcodec-63.dll`; its process lingered (one thread,
+  no CPU, GPU idle at ~26 W, its port refusing connections) holding ~18-20 GB of RAM until its process tree was killed,
+  and the bridge kept waiting until the job was canceled by hand. Seen on `f793f4d9` and `6fd9bcdd` (H3 detail, lab
+  ComfyUI 0.45.6). Cause, reproduced on the CPU: SaveVideo re-encoded the clip's sound with FFmpeg's built-in AAC encoder
+  at its default rate, and on some quiet stereo sound that encoder fails its own check (`Assertion diff >= 0 && diff <=
+  120 failed at aacenc.c`) and aborts. It depends on the sound, not its length; the first explanation (sample counts that
+  are not a multiple of 1024) was wrong. Since #120 post graphs save the picture alone and the bridge copies the source's
+  sound back untouched, so no `-an` upload is needed. Generation jobs and Change what they say still encode their sound in
+  ComfyUI (no crash seen). If a job hangs after every step finished, check the event log and the 0-byte file.
 - **RIFE bends fine repeating lines.** On the brick crane `acfb243b` RIFE warped the mortar lines (worst at frames 52,
   76, 100), and a 1.15x speed-up dropped one frame in seven ("the bricks jumping"). Fixed with speed 1.00 and a rigid
   half-step blend (OpenCV phaseCorrelate) from the 2K clip before RIFE. Watch brick, tiles, railings and blinds after

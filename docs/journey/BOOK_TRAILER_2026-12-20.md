@@ -92,6 +92,7 @@ execution bad"), `23425ecc` and `f71c2440` (posed stills froze), `86dd288c`, `b0
 
 - Start/end pictures on the T8 recipe: untested; the user wants tests before any guide (that guide
   waits).
-- The saving crash: worked around in the edit, not fixed in the bridge; the app's ComfyUI has the same PyAV.
+- The saving crash: worked around in the edit with video-only uploads; the cause turned out to be FFmpeg's AAC encoder,
+  not the sample count, and #120 fixed it in the bridge on 12-20 (post jobs keep the source's sound untouched).
 - The bridge's spill check missed RAM paging (`87ec9eca`, `b018a04e`).
 - The "running after completed" status bug.
