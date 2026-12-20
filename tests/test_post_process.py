@@ -271,7 +271,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(graph["10"]["inputs"]["model_name"], "rife_v4.26.safetensors")
         self.assertEqual(graph["11"]["inputs"]["multiplier"], 2)
         self.assertEqual(graph["30"]["inputs"]["fps"], 48.0)
-        self.assertEqual(graph["30"]["inputs"]["audio"], ["2", 1])
+        self.assertNotIn("audio", graph["30"]["inputs"])   # saved silent; the bridge copies the sound back (issue #119)
         self.assertEqual(graph["31"]["inputs"]["filename_prefix"], "h3_job_x")
         self.assertEqual(classes(graph), post_node_classes(options))
         self.assertEqual(post_model_files(options), [("frame_interpolation", "rife_v4.26.safetensors")])
@@ -821,7 +821,7 @@ class H3DetailWorkflowTests(unittest.TestCase):
                           by_class["MMH3TemporalSplitParams"]["temporal_overlap"]), (68, 17))
         self.assertEqual(by_class["RandomNoise"]["noise_seed"], (2 ** 60 + 7) % 2 ** 50)
         self.assertEqual((by_class["ImageScale"]["width"], by_class["ImageScale"]["height"]), (1920, 1080))  # back
-        self.assertEqual(by_class["CreateVideo"]["audio"], ["2", 1])
+        self.assertNotIn("audio", by_class["CreateVideo"])   # saved silent; the bridge copies the sound back (issue #119)
         self.assertEqual(by_class["SaveVideo"]["filename_prefix"], "h3_bridge_x")
         self.assertEqual(by_class["SaveVideo"]["format.codec.encoding.crf"], 12.0)
         self.assertEqual(classes(g), post_node_classes(options))
@@ -1097,7 +1097,7 @@ class VideoEditWorkflowTests(unittest.TestCase):
         self.assertEqual(rtv["ref_images.ref_image_0"], ["50", 0])          # flat key, not a nested dict
         self.assertEqual(graph["50"]["inputs"]["image"], "upload_jacket.png")
         self.assertEqual(graph["14"]["inputs"]["frame_idx"], 0)
-        self.assertEqual(graph["43"]["inputs"]["audio"], ["2", 1])          # the source's own sound
+        self.assertNotIn("audio", graph["43"]["inputs"])   # saved silent; the bridge copies the sound back (issue #119)
         self.assertEqual(graph["44"]["inputs"]["filename_prefix"], "h3_bridge_x")
 
     def test_every_task_needs_its_lora(self):
@@ -1234,7 +1234,7 @@ class MotionTransferTests(unittest.TestCase):
         self.assertEqual((graph["30"]["inputs"]["steps"], graph["30"]["inputs"]["seed"]), (8, 99))
         self.assertEqual(graph["13"]["inputs"]["ref_images.ref_image_0"], ["50", 0])
         self.assertEqual(graph["50"]["inputs"]["image"], "upload_sheet.png")
-        self.assertEqual(graph["43"]["inputs"]["audio"], ["2", 1])
+        self.assertNotIn("audio", graph["43"]["inputs"])   # saved silent; the bridge copies the sound back (issue #119)
         names = [path.name for path in edit_required_files(options)]
         self.assertIn("sdpose_wholebody_fp16.safetensors", names)
         self.assertIn("rt_detr_v4-x-hgnet_fp16.safetensors", names)

@@ -394,6 +394,22 @@ def chunk_join_command(options: dict, parts: list[Path], source: Path, output: P
     return [*command, "-movflags", "+faststart", str(output)]
 
 
+# Issue #119: ComfyUI's SaveVideo re-encodes sound with FFmpeg's built-in AAC encoder at its default rate. On some quiet
+# stereo sound that encoder fails its own check ("Assertion diff >= 0 && diff <= 120 failed at libavcodec/aacenc.c") and
+# aborts the whole ComfyUI process: lab H3 detail jobs 6fd9bcdd and f793f4d9 hung that way on 2026-12-20, and the same
+# clip aborts on the CPU at the default rate but not at 320k or with the fast coder. Graphs that only pass the source's
+# own sound through therefore save the picture alone, and the bridge puts the source's sound back with these commands.
+def source_sound_commands(video: Path, source: Path, out: Path, seconds: float) -> list[list[str]]:
+    """The processed picture with the source's sound, in the order to try: the sound copied as it is (no encoder at all),
+    then re-encoded at the bridge's 320k when the MP4 cannot hold it as it is, then with the fast AAC coder."""
+    base = ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-i", str(source), "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-t", f"{seconds:.6f}"]
+    tail = ["-movflags", "+faststart", str(out)]
+    return [[*base, "-c:a", "copy", *tail],
+            [*base, "-c:a", "aac", "-b:a", "320k", *tail],
+            [*base, "-c:a", "aac", "-aac_coder", "fast", "-b:a", "320k", *tail]]
+
+
 def uses_visual_enhancer(options: dict) -> bool:
     return options.get("method") in VISUAL_ENHANCER_METHODS
 
@@ -515,9 +531,8 @@ def post_process_workflow(options: dict, video_name: str, prefix: str) -> dict:
                                                          "width": options["width"], "height": options["height"],
                                                          "crop": "center"}}
         frames = ["12", 0]
+    # saved without sound; the bridge copies the source's sound back (issue #119, source_sound_commands)
     g["30"] = {"class_type": "CreateVideo", "inputs": {"images": frames, "fps": fps}}
-    if options.get("audio"):
-        g["30"]["inputs"]["audio"] = ["2", 1]
     g["31"] = {"class_type": "SaveVideo", "inputs": {"video": ["30", 0], "filename_prefix": prefix, "format": "mp4",
                                                      "format.codec": "h264", "format.codec.encoding": "re-encode",
                                                      "format.codec.encoding.crf": 12.0}}
@@ -705,9 +720,8 @@ def h3_detail_workflow(options: dict, video_name: str, prefix: str, seed: int) -
                                                           "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}}
     g["42"] = {"class_type": "ImageScale", "inputs": {"image": ["41", 0], "upscale_method": "lanczos", "width": out_w,
                                                       "height": out_h, "crop": "disabled"}}
+    # saved without sound; the bridge copies the source's sound back (issue #119, source_sound_commands)
     g["43"] = {"class_type": "CreateVideo", "inputs": {"images": ["42", 0], "fps": float(options["fps"])}}
-    if options.get("audio"):
-        g["43"]["inputs"]["audio"] = ["2", 1]
     g["44"] = {"class_type": "SaveVideo", "inputs": {"video": ["43", 0], "filename_prefix": prefix, "format": "mp4",
                                                      "format.codec": "h264", "format.codec.encoding": "re-encode",
                                                      "format.codec.encoding.crf": 12.0}}
@@ -947,8 +961,8 @@ def ltx_upscale_workflow(options: dict, video_name: str, prefix: str, seed: int,
         "21": {"class_type": "ImageScale", "inputs": {"image": ["20", 0], "upscale_method": "lanczos",
                                                       "width": options["width"], "height": options["height"],
                                                       "crop": "center"}},
-        "43": {"class_type": "CreateVideo", "inputs": {"images": ["21", 0], "fps": LTX_UPSCALE_FPS,
-                                                       "audio": ["2", 1]}},
+        # pieces are saved without sound: the join takes the source's own sound (issue #119)
+        "43": {"class_type": "CreateVideo", "inputs": {"images": ["21", 0], "fps": LTX_UPSCALE_FPS}},
         "44": {"class_type": "SaveVideo", "inputs": {"video": ["43", 0], "filename_prefix": prefix, "format": "mp4",
                                                      "format.codec": "h264", "format.codec.encoding": "re-encode",
                                                      "format.codec.encoding.crf": 12.0}},
