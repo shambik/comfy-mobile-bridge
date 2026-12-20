@@ -597,6 +597,31 @@ def update_job(job_id: str, **values):
         db.execute(f"UPDATE jobs SET {assignments} WHERE id=?", (*values.values(), job_id))
 
 
+PROGRESS_WRITABLE_STATUSES = ("starting", "running")
+
+
+def update_running_job(job_id: str, **values) -> bool:
+    """Write live-progress fields only while the job is still starting or running.
+
+    ComfyUI's progress feed can deliver events after the worker has moved the job on. Without this guard a
+    late event turned a completed job back into "running" 2.4 s after it finished (issue #117). Returns
+    whether the row was written.
+    """
+    if not values:
+        return False
+    values["updated_at"] = now_iso()
+    if "runtime" in values:
+        values["runtime_json"] = json.dumps(values.pop("runtime"), ensure_ascii=False)
+    assignments = ",".join(f"{key}=?" for key in values)
+    allowed = ",".join("?" for _ in PROGRESS_WRITABLE_STATUSES)
+    with connect() as db:
+        cursor = db.execute(
+            f"UPDATE jobs SET {assignments} WHERE id=? AND status IN ({allowed})",
+            (*values.values(), job_id, *PROGRESS_WRITABLE_STATUSES),
+        )
+        return cursor.rowcount > 0
+
+
 def _sequence_items(db, sequence_id: str) -> list[dict]:
     rows = db.execute(
         """
