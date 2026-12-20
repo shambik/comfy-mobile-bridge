@@ -21,7 +21,7 @@ from .config import (AUDIOLOCK_NODE_DIR, AUDIO_VAE, CLIPPROJ_NODE_DIR, CLIPPROJ_
                      LOGS, MODELS, OMNI_FILES, PIKA_FILES, PIKA_TURBO4_FILES, REF2VA_MODEL, REF2VA_TURBO_LORA, SEQUENCES, PRISM_MODEL, SINGULARITY_FULL_MODEL,
                      SKIN_FILES, SKIN_MODELS, OUTPUT, TEMP, VISUAL_ENHANCER_CLI, visual_enhancer_ready)
 from .db import (connect, get_job, get_sequence, historical_generation_seconds,
-                 now_iso, update_job, update_sequence)
+                 now_iso, update_job, update_running_job, update_sequence)
 from .diagnostics import (JobTimeline, comfy_log_lines, host_snapshot, keep_samples,
                           log_offset, workflow_graph)
 from .media import assemble_clips, extract_last_frame
@@ -1337,9 +1337,14 @@ class QueueWorker:
                                   "no_limits": no_limits}
         ws_ready = asyncio.Event()
         ws_stop = asyncio.Event()
+        # Issue #117: once every batch has finished, the live feed may still deliver queued events; they must not
+        # move the job (now verifying or completed) back to running.
+        progress_feed = {"open": True}
 
         async def on_comfy_message(message: dict):
             nonlocal sampling_started
+            if not progress_feed["open"]:
+                return
             data = message.get("data") or {}
             event_prompt_id = data.get("prompt_id")
             if not prompt_id or event_prompt_id != prompt_id:
@@ -1351,8 +1356,8 @@ class QueueWorker:
             historical_eta = max(0.0, estimated_total - elapsed) if estimated_total else None
 
             if event_type == "execution_start":
-                update_job(job["id"], status="running", phase="starting", eta_seconds=historical_eta)
-                self._update_parent_progress(job, "starting", 0, historical_eta)
+                if update_running_job(job["id"], status="running", phase="starting", eta_seconds=historical_eta):
+                    self._update_parent_progress(job, "starting", 0, historical_eta)
                 return
 
             if event_type == "executing":
@@ -1360,11 +1365,12 @@ class QueueWorker:
                 if node_id == SAMPLER_NODE_ID:
                     if sampling_started is None:
                         sampling_started = time.monotonic()
-                    update_job(job["id"], status="running", phase="sampling")
-                    self._update_parent_progress(job, "sampling", 0, historical_eta)
+                    if update_running_job(job["id"], status="running", phase="sampling"):
+                        self._update_parent_progress(job, "sampling", 0, historical_eta)
                 elif sampling_started is not None and node_id is not None:
-                    update_job(job["id"], status="running", phase="processing", progress=1, eta_seconds=historical_eta)
-                    self._update_parent_progress(job, "processing", 1, historical_eta)
+                    if update_running_job(job["id"], status="running", phase="processing", progress=1,
+                                          eta_seconds=historical_eta):
+                        self._update_parent_progress(job, "processing", 1, historical_eta)
                 return
 
             if event_type == "progress":
@@ -1398,17 +1404,18 @@ class QueueWorker:
                 step_eta = ((total - value) * sample_elapsed / value) if value > 0 else None
                 candidates = [eta for eta in (step_eta, historical_eta) if eta is not None]
                 eta = max(candidates) if candidates else None
-                update_job(
+                if update_running_job(
                     job["id"], status="running", phase="sampling", progress=fraction,
                     step=step, total_steps=total,
                     eta_seconds=round(max(0.0, eta), 1) if eta is not None else None,
-                )
-                self._update_parent_progress(job, "sampling", fraction, eta)
+                ):
+                    self._update_parent_progress(job, "sampling", fraction, eta)
                 return
 
             if event_type == "executed" and str(data.get("node")) == SAMPLER_NODE_ID:
-                update_job(job["id"], status="running", phase="processing", progress=1, eta_seconds=historical_eta)
-                self._update_parent_progress(job, "processing", 1, historical_eta)
+                if update_running_job(job["id"], status="running", phase="processing", progress=1,
+                                      eta_seconds=historical_eta):
+                    self._update_parent_progress(job, "processing", 1, historical_eta)
 
         monitor_task = asyncio.create_task(
             self.comfy.monitor_progress(client_id, on_comfy_message, ws_ready, ws_stop)
@@ -1585,6 +1592,7 @@ class QueueWorker:
                                                     batch_ram_gb=round(batch_ram_mib / 1024, 1))
                         update_job(job["id"], runtime=runtime)
 
+            progress_feed["open"] = False   # every batch finished: later feed events are stale (issue #117)
             elapsed = time.monotonic() - started
             eta = max(0.0, estimated_total - elapsed) if estimated_total else None
             update_job(
@@ -1695,6 +1703,7 @@ class QueueWorker:
                             eta_seconds=None, error=str(exc)[:8000], finished_at=now_iso(),
                         )
         finally:
+            progress_feed["open"] = False
             ws_stop.set()
             try:
                 await asyncio.wait_for(monitor_task, timeout=3)
