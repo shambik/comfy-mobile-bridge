@@ -1234,13 +1234,12 @@ pictures, posed mid-action stills, flat-lit stills).
   `rife` on 10–15 s Context-Loop takes (`CTX_15S`, `B3_MARKS`, `B5_RING_10S`),
   trim to the exact used frame window (with a 4-frame safety margin) and store
   `frame_offset`. RAM and post-process time shrink with the frames removed.
-- **Video-only post-process uploads (`-an`) to bypass PyAV `SaveVideo` crash:**
-  On ComfyUI `0.45.6` with `av==19.0.2`, `32 kHz` AAC audio whose sample count
-  is not a multiple of `1024` aborts `avcodec-63.dll` inside `SaveVideo` (see
-  `docs/HARDWARE_AND_VRAM.md`). Stripping audio (`-c:v copy -an`) before
-  submitting `h3detail`/`rife` jobs and reading audio from the untouched 24 fps
-  originals during assembly eliminated crashes across all 22 RIFE `2560×1440`
-  clips while preserving clean original audio.
+- **Post-process jobs keep the clip's own sound (no `-an` needed since #120):**
+  ComfyUI's SaveVideo used to re-encode the sound with FFmpeg's built-in AAC
+  encoder, which aborts ComfyUI on some quiet stereo sound (see
+  `docs/HARDWARE_AND_VRAM.md`). Post graphs now save the picture alone and the
+  bridge copies the source's sound back untouched, so finished clips go into
+  RIFE, RTX VSR and H3 detail with their sound.
 - **RIFE repeating-architecture artifact:** On fine repeating brick courses
   during a vertical crane (`acfb243b`), RIFE 4.26 warped mortar lines at H3's
   24-frame VAE steps (`24f = 52, 76, 100`), worsened by `1.15×` frame-dropping.
